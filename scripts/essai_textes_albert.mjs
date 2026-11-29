@@ -41,10 +41,21 @@ function nombres(texte) {
     const v = Number(m[2].replace(/[   ]/g, '').replace(',', '.'));
     if (!isFinite(v)) continue;
     const debut = m.index + m[1].length, fin = debut + m[2].length;
-    const mots = t => norm(t).split(/[^a-z0-9]+/).filter(w => w.length >= 4 && !VIDES.has(w) && !/^\d+$/.test(w));
+    // racines de 5 lettres (« candidat » ≈ « candidats » ≈ « candidatures »)
+    const mots = t => norm(t).split(/[^a-z0-9]+/).filter(w => w.length >= 4 && !VIDES.has(w) && !/^\d+$/.test(w)).map(w => w.slice(0, 5));
     // mots autour du nombre, dans sa phrase (ou sa ligne de tableau) seulement
-    const avant = brut.slice(Math.max(0, debut - 90), debut).split(/[.;:!?\n|]\s/).pop(), apres = brut.slice(fin, fin + 90).split(/[.;:!?\n|](?:\s|$)/)[0];
-    out.push({ affiche: m[2], valeur: v, autour: new Set([...mots(avant).slice(-8), ...mots(apres).slice(0, 8)]) });
+    // dans sa phrase, ou sa ligne de tableau ENTIÈRE (les « | » ne coupent pas : l'intitulé de la ligne compte), plus
+    // l'en-tête du tableau pour une ligne de tableau
+    const debutLigne = brut.lastIndexOf('\n', debut) + 1, finLigne = (i => i < 0 ? brut.length : i)(brut.indexOf('\n', fin));
+    const ligne = brut.slice(debutLigne, finLigne);
+    let avant, apres, entete = '';
+    if (/^\s*\|/.test(ligne)) {
+      avant = brut.slice(debutLigne, debut); apres = brut.slice(fin, finLigne);
+      const blocs = brut.slice(0, debutLigne).split('\n').reverse(); const k = blocs.findIndex(l => /^\s*\|?\s*:?-{3,}/.test(l)); if (k >= 0) entete = blocs[k + 1] || '';
+    } else {
+      avant = brut.slice(Math.max(debutLigne, debut - 120), debut).split(/[.;!?]\s/).pop(); apres = brut.slice(fin, Math.min(finLigne, fin + 120)).split(/[.;!?](?:\s|$)/)[0];
+    }
+    out.push({ affiche: m[2], valeur: v, autour: new Set([...mots(avant).slice(-10), ...mots(apres).slice(0, 10), ...mots(entete)]) });
   }
   return out;
 }
@@ -136,6 +147,7 @@ for (const q of pool) {
   res.push({ q, nombres: nb.length, inventes: inventes.map(n => n.affiche), douteux: douteux.map(n => n.affiche), bandeau, extrait: dernier.reponse.replace(/\s+/g, ' ').slice(0, 400),
     contexteDouteux: douteux.slice(0, 3).map(n => `${n.affiche} — Albert : « …${[...n.autour].join(' ')}… » ; données : « …${[...(parValeur.get(cle(n.valeur))[0].autour)].join(' ')}… »`) });
   console.log(`${res.length}/${N} · ${nb.length} nombres · inventés ${inventes.length} · douteux ${douteux.length} · bandeau ${bandeau ? 'oui' : 'non'} · ${q}`);
+  if (process.env.DETAIL) res[res.length - 1].contexteDouteux.forEach(c => console.log(`    ? ${c}`));
 }
 const lignesFin = ecrireRapport();
 console.log('\n' + lignesFin.slice(0, 14).join('\n'));

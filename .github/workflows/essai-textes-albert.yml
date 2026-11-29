@@ -12,6 +12,10 @@ on:
         description: 'Nombre de questions ouvertes (appels à Albert)'
         required: false
         default: '200'
+      detail:
+        description: 'Afficher dans le journal les nombres à relire (1 = oui)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -33,6 +37,7 @@ jobs:
         run: node scripts/essai_textes_albert.mjs
         env:
           NOMBRE: ${{ inputs.nombre }}
+          DETAIL: ${{ inputs.detail }}
       - name: Garder le rapport
         if: always()
         uses: actions/upload-artifact@v4
