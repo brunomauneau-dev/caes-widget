@@ -19,7 +19,7 @@ permissions:
 jobs:
   essai:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 230
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

@@ -59,7 +59,11 @@ const srv = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': TYPES[path.extname(f)] || 'application/octet-stream' }); res.end(fs.readFileSync(f));
 });
 await new Promise(ok => srv.listen(0, ok));
-const BASE = `http://localhost:${srv.address().port}`;
+// la page est servie sous l'adresse du widget en service : le proxy Albert n'accepte que cette origine (CORS).
+// Les fichiers viennent de ce dépôt (Playwright intercepte l'adresse), pas du site publié.
+const ORIGINE = 'https://brunomauneau-dev.github.io';
+const BASE = `${ORIGINE}/caes-widget`;
+const LOCAL = `http://localhost:${srv.address().port}`;
 const nav = await chromium.launch();
 const page = await nav.newPage({ viewport: { width: 900, height: 1000 } });
 const erreurs = [];
@@ -70,36 +74,21 @@ page.on('response', async resp => {
   if (!resp.url().includes(PROXY) || !/chat\/completions/.test(resp.url())) return;
   try { const req = JSON.parse(resp.request().postData() || '{}'); const rep = await resp.json(); dernier = { messages: req.messages || [], reponse: rep.choices?.[0]?.message?.content || '' }; } catch (e) { dernier = { erreur: e.message }; }
 });
+await page.route(`${ORIGINE}/**`, async route => {
+  const u = new URL(route.request().url());
+  const r = await fetch(`${LOCAL}${u.pathname.replace(/^\/caes-widget/, '')}`);
+  route.fulfill({ status: r.status, headers: { 'content-type': r.headers.get('content-type') || 'text/plain' }, body: Buffer.from(await r.arrayBuffer()) });
+});
+page.on('requestfailed', req => { if (req.url().includes(PROXY)) console.log(`  échec de l'appel à Albert : ${req.failure()?.errorText}`); });
+console.log(`page : ${BASE}/index.html (fichiers du dépôt)`);
 await page.goto(`${BASE}/index.html`);
 await page.waitForFunction(() => typeof defaultOpenDataState !== 'undefined' && defaultOpenDataState === 'ready', null, { timeout: 180000 });
+console.log(`open data chargé : ${await page.evaluate(() => (defaultOpenDataTable?.objects || []).length)} formations`);
+const DEBUT = Date.now(), BUDGET = Number(process.env.BUDGET_MIN || 200) * 60000; // arrêt propre avant la limite de GitHub
 
 const res = [];
-for (const q of pool) {
-  if (res.length >= N) break;
-  const moteur = await page.evaluate(qq => { try { return isDataEngineQuestion(qq) && !!detectDataEnginePlan(qq) && shouldAnswerLocallyWithoutAlbert(runDataEnginePlan(detectDataEnginePlan(qq), [])); } catch (e) { return false; } }, q);
-  if (moteur) continue; // calculé par le widget, sans texte d'Albert
-  await page.evaluate(() => { try { createNewSession(); } catch (e) { /* */ } });
-  dernier = null;
-  await page.fill('#chat-input', q);
-  await page.click('#btn-send');
-  // réponse d'Albert reçue, puis affichée (le message « en cours » a disparu)
-  for (let t = 0; t < 240 && !dernier; t++) await page.waitForTimeout(500);
-  try { await page.waitForFunction(() => !document.querySelector('.loading-msg'), null, { timeout: 30000 }); } catch (e) { /* délai */ }
-  await page.waitForTimeout(300);
-  const bandeau = await page.evaluate(() => !![...document.querySelectorAll('.msg.assistant .msg-bubble')].pop()?.querySelector('.alerte-chiffres-albert'));
-  if (!dernier || dernier.erreur || !dernier.reponse) { res.push({ q, erreur: dernier?.erreur || 'pas de réponse d’Albert' }); continue; }
-  const sources = dernier.messages.filter(m => m.role !== 'assistant').map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n');
-  const parValeur = new Map(); nombres(sources).forEach(n => { const k = cle(n.valeur); if (!parValeur.has(k)) parValeur.set(k, []); parValeur.get(k).push(n); });
-  const nb = nombres(dernier.reponse).filter(n => !anodin(n.valeur));
-  const inventes = nb.filter(n => !parValeur.has(cle(n.valeur)));
-  const douteux = nb.filter(n => parValeur.has(cle(n.valeur)) && !parValeur.get(cle(n.valeur)).some(s => [...n.autour].some(w => s.autour.has(w))));
-  res.push({ q, nombres: nb.length, inventes: inventes.map(n => n.affiche), douteux: douteux.map(n => n.affiche), bandeau, extrait: dernier.reponse.replace(/\s+/g, ' ').slice(0, 400),
-    contexteDouteux: douteux.slice(0, 3).map(n => `${n.affiche} — Albert : « …${[...n.autour].join(' ')}… » ; données : « …${[...(parValeur.get(cle(n.valeur))[0].autour)].join(' ')}… »`) });
-  console.log(`${res.length}/${N} · ${nb.length} nombres · inventés ${inventes.length} · douteux ${douteux.length} · bandeau ${bandeau ? 'oui' : 'non'} · ${q}`);
-}
-await nav.close(); srv.close();
-
-// ─── Rapport ─────────────────────────────────────────────────────────────────
+// ─── Rapport (réécrit toutes les 10 questions : il survit à un arrêt) ─────────────────────────────────────────────────────────────────
+function ecrireRapport() {
 const ok = res.filter(x => !x.erreur);
 const tot = k => ok.reduce((t, x) => t + (Array.isArray(x[k]) ? x[k].length : x[k] || 0), 0);
 const avecInv = ok.filter(x => x.inventes.length), sansBandeau = avecInv.filter(x => !x.bandeau), bandeauAtort = ok.filter(x => !x.inventes.length && x.bandeau);
@@ -119,4 +108,36 @@ const lignes = [
 ];
 fs.writeFileSync('textes_albert.md', lignes.join('\n'));
 fs.writeFileSync('textes_albert.json', JSON.stringify(res, null, 1));
-console.log('\n' + lignes.slice(0, 14).join('\n'));
+return lignes;
+}
+
+
+for (const q of pool) {
+  if (res.length >= N) break;
+  if (Date.now() - DEBUT > BUDGET) { console.log('budget de temps atteint : arrêt, rapport sur les questions posées'); break; }
+  if (res.length && res.length % 10 === 0) ecrireRapport();
+  const moteur = await page.evaluate(qq => { try { return isDataEngineQuestion(qq) && !!detectDataEnginePlan(qq) && shouldAnswerLocallyWithoutAlbert(runDataEnginePlan(detectDataEnginePlan(qq), [])); } catch (e) { return false; } }, q);
+  if (moteur) continue; // calculé par le widget, sans texte d'Albert
+  await page.evaluate(() => { try { createNewSession(); } catch (e) { /* */ } });
+  dernier = null;
+  await page.fill('#chat-input', q);
+  await page.click('#btn-send');
+  // réponse d'Albert reçue, puis affichée (le message « en cours » a disparu)
+  for (let t = 0; t < 180 && !dernier; t++) await page.waitForTimeout(500);
+  try { await page.waitForFunction(() => !document.querySelector('.loading-msg'), null, { timeout: 30000 }); } catch (e) { /* délai */ }
+  await page.waitForTimeout(300);
+  const bandeau = await page.evaluate(() => !![...document.querySelectorAll('.msg.assistant .msg-bubble')].pop()?.querySelector('.alerte-chiffres-albert'));
+  if (!dernier || dernier.erreur || !dernier.reponse) { res.push({ q, erreur: dernier?.erreur || 'pas de réponse d’Albert' }); console.log(`${res.length}/${N} · ERREUR ${res[res.length - 1].erreur} · ${q}`); continue; }
+  const sources = dernier.messages.filter(m => m.role !== 'assistant').map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n');
+  const parValeur = new Map(); nombres(sources).forEach(n => { const k = cle(n.valeur); if (!parValeur.has(k)) parValeur.set(k, []); parValeur.get(k).push(n); });
+  const nb = nombres(dernier.reponse).filter(n => !anodin(n.valeur));
+  const inventes = nb.filter(n => !parValeur.has(cle(n.valeur)));
+  const douteux = nb.filter(n => parValeur.has(cle(n.valeur)) && !parValeur.get(cle(n.valeur)).some(s => [...n.autour].some(w => s.autour.has(w))));
+  res.push({ q, nombres: nb.length, inventes: inventes.map(n => n.affiche), douteux: douteux.map(n => n.affiche), bandeau, extrait: dernier.reponse.replace(/\s+/g, ' ').slice(0, 400),
+    contexteDouteux: douteux.slice(0, 3).map(n => `${n.affiche} — Albert : « …${[...n.autour].join(' ')}… » ; données : « …${[...(parValeur.get(cle(n.valeur))[0].autour)].join(' ')}… »`) });
+  console.log(`${res.length}/${N} · ${nb.length} nombres · inventés ${inventes.length} · douteux ${douteux.length} · bandeau ${bandeau ? 'oui' : 'non'} · ${q}`);
+}
+const lignesFin = ecrireRapport();
+console.log('\n' + lignesFin.slice(0, 14).join('\n'));
+await nav.close(); srv.close();
+
