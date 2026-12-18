@@ -132,6 +132,19 @@ try {
   const t7 = await m.poser('combien de jeunes sortis du suivi');
   assert(/Calcul exact/.test(t7) && nombre(t7, sortis), `« jeunes sortis du suivi » : ${sortis} affichés (avant : tous les jeunes)`);
   assert(!m.erreurs.length, `aucune erreur dans la page${m.erreurs.length ? ` (${m.erreurs.slice(0, 3).join(' ; ')})` : ''}`);
+
+  console.log('\nSuivi de jeunes : table des actions (une ligne = une action, plusieurs par jeune)');
+  const tabsA = Object.fromEntries(Object.keys(TJ).filter(k => k !== 'Activites').map(k => [k, colonnes(TJ[k])]));
+  Object.assign(tabsA, SJ.meta);
+  const a2 = await ouvrir({ courante: 'Activites', enregistrements: TJ.Activites, tables: tabsA });
+  const ty = new Map(TJ.Types_activite.map(x => [x.id, x]));
+  const ents = TJ.Activites.filter(x => ty.get(x.Type).Libelle === 'Entretien individuel');
+  const t8 = await a2.poser("combien d'entretiens individuels");
+  assert(/Calcul exact/.test(t8) && nombre(t8, ents.length), `« entretiens individuels » : ${ents.length} actions affichées`);
+  const nj = new Set(ents.map(x => x.Jeune)).size;
+  const t9 = await a2.poser('combien de jeunes ont eu un entretien individuel');
+  assert(/Calcul exact/.test(t9) && nombre(t9, nj), `« jeunes ayant eu un entretien individuel » : ${nj} jeunes différents (pas ${ents.length} entretiens)`);
+  assert(!a2.erreurs.length, `aucune erreur dans la page${a2.erreurs.length ? ` (${a2.erreurs.slice(0, 3).join(' ; ')})` : ''}`);
 } catch (e) {
   console.error(`  ✗ erreur : ${e.stack || e.message}`); failed++;
 } finally {

@@ -99,6 +99,24 @@ const ID_ELEVE_RE = /^(?:identifiant|id|numero|num|n|no|ine)(?: national)?(?: de
 function colonneIdentifiantEleve(headers) {
   return (headers || []).find(x => ID_ELEVE_RE.test(normalizeText(String(x || '').replace(/_/g, ' ')))) || null;
 }
+// v27.5.32 — mot pour une ligne d'une table de vœux ou d'événements (« vœu », « action ») : celui de la table s'il est connu
+function motUnite(table, n) {
+  const u = table && table.uniteLignes;
+  return u ? (n > 1 ? u.p : u.s) : (n > 1 ? 'vœux' : 'vœu');
+}
+// unité d'une table d'événements d'après son nom dans Grist (« Activites » → action, « Entretiens » → entretien)
+const _UNITES_TABLE = { activite: { s: 'action', p: 'actions', mots: ['action', 'activite', 'intervention'] }, action: { s: 'action', p: 'actions', mots: ['action', 'activite', 'intervention'] },
+  intervention: { s: 'intervention', p: 'interventions', mots: ['intervention', 'action'] }, entretien: { s: 'entretien', p: 'entretiens', mots: ['entretien'] },
+  rendez: { s: 'rendez-vous', p: 'rendez-vous', mots: ['rendez', 'rdv'] }, parcour: { s: 'parcours', p: 'parcours', mots: ['parcours'] }, absence: { s: 'absence', p: 'absences', mots: ['absence'] },
+  inscription: { s: 'inscription', p: 'inscriptions', mots: ['inscription'] }, evenement: { s: 'événement', p: 'événements', mots: ['evenement'] } };
+function uniteDeTable(nom) {
+  const m = _motsNom(nom);
+  if (!m.length) return null;
+  const u = _UNITES_TABLE[m[0]] || _UNITES_TABLE[m[0].replace(/s$/, '')];
+  if (u) return u;
+  const s = String(nom).replace(/_/g, ' ').toLowerCase();
+  return { s: s.replace(/s$/, ''), p: s, mots: [m[0]] };
+}
 function avecUnite(t) {
   if (t && !t.rowUnit) {
     const u = uniteDesLignes(t.headers);
@@ -339,10 +357,19 @@ function enrichirParReferences(objets, nomTable, tables, refs, chemin = [], memo
   // de référence (« Agent_Departement », « Jeune_Departement ») : aucun choix au hasard d'une version « sans préfixe »
   const compte = new Map();
   etapes.forEach(e => e.cles.forEach(c => compte.set(c, (compte.get(c) || 0) + 1)));
+  // un nom sans préfixe qui serait aussi le nom préfixé d'une autre colonne (« Etablissement_Departement » venu de Jeune
+  // et « Etablissement » + « Departement ») est préfixé lui aussi : chaque nom dit son chemin
+  const aPrefixer = new Set([...compte].filter(([c, k]) => k > 1 || propres.has(c)).map(([c]) => c));
+  let change = true;
+  while (change) {
+    change = false;
+    const prefixes = new Set(etapes.flatMap(e => e.cles.filter(c => aPrefixer.has(c)).map(c => `${e.col}_${c}`)));
+    etapes.forEach(e => e.cles.forEach(c => { if (!aPrefixer.has(c) && prefixes.has(c)) { aPrefixer.add(c); change = true; } }));
+  }
   const pris = new Set(propres);
   etapes.forEach(e => {
     e.noms = new Map();
-    e.cles.forEach(c => { let n = (compte.get(c) > 1 || propres.has(c)) ? `${e.col}_${c}` : c; let k = 2; while (pris.has(n)) n = `${e.col}_${c}_${k++}`; e.noms.set(c, n); pris.add(n); });
+    e.cles.forEach(c => { let n = aPrefixer.has(c) ? `${e.col}_${c}` : c; let k = 2; while (pris.has(n)) n = `${e.col}_${c}_${k++}`; e.noms.set(c, n); pris.add(n); });
   });
   // 2e passage : valeurs
   for (const e of etapes) {
@@ -433,6 +460,15 @@ function buildGristQueryTable() {
     if (jointures.length) {
       const headers = Object.keys(objets[0]).filter(f => f !== 'id' && f !== 'manualSort');
       const table = avecUnite({ source: 'Grist', name: `Table Grist connectée (+ ${[...new Set(jointures.map(j => j.table))].join(', ')})`, headers, objects: objets, jointures, routes: routesDesColonnes(headers, jointures, gristRecords) });
+      // v27.5.32 — table d'événements (Activites) qui pointe vers la personne suivie (Jeune) : plusieurs lignes par
+      // personne ; « combien de jeunes » compte des jeunes différents, « combien d'actions » des lignes
+      if (!table.rowUnit) {
+        const ref = jointures.find(j => j.reference && !j.liste && !j.indirecte && _TABLE_PERSONNES_RE.test(_motsNom(j.table).join(' ')) && !_TABLE_PERSONNEL_RE.test(_motsNom(j.table).join(' ')));
+        if (ref) {
+          const vals = objets.map(o => String(o?.[ref.cle] ?? '').trim()).filter(Boolean);
+          if (vals.length && new Set(vals).size < vals.length * 0.95) { table.rowUnit = 'voeu'; table.cleEleve = ref.cle; table.uniteLignes = uniteDeTable(principale === '__principale__' ? 'lignes' : principale); }
+        }
+      }
       _gristJointMemo = { recs: gristRecords, liees, table };
       return table;
     }
