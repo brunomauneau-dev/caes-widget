@@ -137,6 +137,8 @@ function schemaPourAlbertVerif(table) {
     let num = 0, vide = 0;
     objets.forEach(r => { const v = String(r?.[h] ?? '').trim(); if (!v) { vide++; return; } if (/^-?\d+([.,]\d+)?$/.test(v)) num++; vals.set(v, (vals.get(v) || 0) + 1); });
     const n = objets.length - vide;
+    // v27.6.7 — colonne nominative : son nom seulement, jamais ses valeurs
+    if (typeof colonneNominative === 'function' && colonneNominative(h)) return `- « ${h} » : nominatif (valeurs non transmises)`;
     if (n && num >= n * 0.8) return `- « ${h} » : nombre`;
     const top = [...vals.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([v]) => v);
     return `- « ${h} » : texte, ${vals.size} valeurs${vals.size <= 60 ? ` (ex. : ${top.join(' ; ')})` : ` (ex. : ${top.slice(0, 5).join(' ; ')})`}`;
@@ -177,7 +179,8 @@ async function demanderLectureAlbert(questions, table, { fetchImpl = (typeof fet
   const debut = Date.now();
   try {
     const r = await fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctrl ? ctrl.signal : undefined,
-      body: JSON.stringify({ model: modele, temperature: 0, messages: [{ role: 'system', content: `${CONSIGNE_VERIF}\n\n${table._schemaVerif}` }, { role: 'user', content: `${conv}Question : ${questions[questions.length - 1]}` }] }) });
+      // v27.6.7 — valeurs nominatives masquées avant l'envoi
+      body: JSON.stringify({ model: modele, temperature: 0, messages: (typeof messagesPourAlbert === 'function' ? messagesPourAlbert : (x => x))([{ role: 'system', content: `${CONSIGNE_VERIF}\n\n${table._schemaVerif}` }, { role: 'user', content: `${conv}Question : ${questions[questions.length - 1]}` }]) }) });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const texte = (await r.json())?.choices?.[0]?.message?.content || '';
     return { ...lireLectureAlbert(texte), ms: Date.now() - debut };

@@ -42,7 +42,7 @@ const colonnes = rows => { const o = {}; Object.keys(rows[0]).forEach(k => { o[k
 
 // ─── Une page, Grist simulé ──────────────────────────────────────────────────
 const navigateur = await chromium.launch();
-async function ouvrir({ courante, enregistrements, tables }) {
+async function ouvrir({ courante, enregistrements, tables, albert = null }) {
   const page = await navigateur.newPage({ viewport: { width: 480, height: 900 } });
   const erreurs = [];
   page.on('pageerror', e => erreurs.push(e.message));
@@ -54,6 +54,13 @@ async function ouvrir({ courante, enregistrements, tables }) {
   }, { courante, tables });
   // aucun appel réseau : seule la page locale répond (Albert et l'open data échouent proprement)
   await page.route('**/*', route => route.request().url().startsWith(BASE) ? route.continue() : route.fulfill({ status: 503, body: '{}' }));
+  // Albert simulé (facultatif) : chaque requête envoyée est gardée pour vérifier son contenu
+  if (albert) await page.route('**/v1/chat/completions', route => {
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'Content-Type, Authorization', 'access-control-allow-methods': 'POST, OPTIONS' };
+    if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    albert.push(route.request().postData() || '');
+    return route.fulfill({ status: 200, headers: { ...cors, 'content-type': 'application/json' }, body: JSON.stringify({ choices: [{ message: { content: '<p>Synthèse.</p>' } }] }) });
+  });
   await page.goto(`${BASE}/index.html`);
   await page.waitForFunction(() => typeof window.__cb === 'function', null, { timeout: 15000 });
   await page.evaluate(v => window.__cb(v), enregistrements);
@@ -95,6 +102,20 @@ try {
   const t5 = await a.poser("combien d'élèves des Landes");
   assert(/Calcul exact/.test(t5) && nombre(t5, landes), `« élèves des Landes » (table Eleves liée) : ${landes} affichés`);
   assert(!a.erreurs.length, `aucune erreur dans la page${a.erreurs.length ? ` (${a.erreurs.slice(0, 3).join(' ; ')})` : ''}`);
+
+  console.log('\nConfidentialité : table de jeunes suivis (noms, prénoms, dates de naissance)');
+  const JEUNES = Array.from({ length: 80 }, (_, i) => ({ id: i + 1, Identifiant: `J-2026-${String(i + 1).padStart(4, '0')}`, Nom: ['FICTIF', 'EXEMPLE', 'MAQUETTE'][i % 3],
+    Prenom: ['Camille', 'Yanis', 'Inès', 'Théo'][i % 4], Date_naissance: `2009-0${1 + (i % 9)}-1${i % 9}`, Sexe: i % 2 ? 'F' : 'M', Statut: ['Sorti sans solution', 'Scolarisé - absentéiste'][i % 2] }));
+  const envoyes = [];
+  const j = await ouvrir({ courante: 'Jeunes', enregistrements: JEUNES, tables: {}, albert: envoyes });
+  await j.page.fill('#chat-input', 'Fais une synthèse de ce tableau'); await j.page.click('#btn-send');
+  await j.page.waitForFunction(() => !document.querySelector('.loading-msg') && document.querySelectorAll('.msg.assistant .msg-bubble').length > 0, null, { timeout: 15000 }).catch(() => {});
+  await j.page.waitForTimeout(500);
+  const noms = ['FICTIF', 'EXEMPLE', 'MAQUETTE', 'Camille', 'Yanis', 'Inès', 'Théo', '2009-01-10'];
+  const fuite = envoyes.flatMap(b => noms.filter(n => b.includes(n)));
+  assert(envoyes.length >= 1, `une requête est bien partie vers Albert (${envoyes.length})`);
+  assert(!fuite.length, `aucun nom, prénom ni date de naissance dans ce qui part vers Albert${fuite.length ? ` (trouvés : ${[...new Set(fuite)].join(', ')})` : ''}`);
+  assert(!j.erreurs.length, `aucune erreur dans la page${j.erreurs.length ? ` (${j.erreurs.slice(0, 3).join(' ; ')})` : ''}`);
 } catch (e) {
   console.error(`  ✗ erreur : ${e.stack || e.message}`); failed++;
 } finally {

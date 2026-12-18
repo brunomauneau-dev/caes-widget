@@ -32,7 +32,8 @@ EXEMPLES (à suivre strictement) :
 DONNÉES :\n${composerCtx}`;
   const resp = await fetch(albertConfig.endpoint, {
     method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({ model: albertConfig.model, messages:[{role:'system',content:prompt},{role:'user',content:`Génère l'infographie : ${question}`}], temperature:0.2 })
+    // v27.5.29 — valeurs nominatives masquées avant l'envoi
+    body: JSON.stringify({ model: albertConfig.model, messages:(typeof messagesPourAlbert === 'function' ? messagesPourAlbert : (x => x))([{role:'system',content:prompt},{role:'user',content:`Génère l'infographie : ${question}`}]), temperature:0.2 })
   });
   if (!resp.ok) throw new Error(`Erreur ${resp.status}`);
   const data = await resp.json();
