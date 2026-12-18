@@ -5260,6 +5260,107 @@ function _filtreSansValeur(plan) {
   }
   return null;
 }
+// v27.5.108 — « jeunes sortis du suivi » / « encore suivis » : la colonne « Date de sortie … » remplie / vide (avant :
+// « sortis » ressemblait au nom de la colonne, le mot passait pour traité et TOUS les jeunes étaient comptés)
+function _etatParDateSortie(plan) {
+  if (!['count_rows', 'group_by', 'top', 'sum', 'stats', 'pivot'].includes(plan.tool) || plan.part) return null;
+  const q = normalizeText(plan.question || '');
+  const encours = /\b(?:encore|toujours|actuellement|en cours de) (?:suivi|accompagne|inscrit)\w*|\b(?:non|pas|jamais) sorti\w*|\bsuivis? en cours\b|\bsans (?:date de )?sortie\b/.test(q);
+  const sortis = !encours && /\bsorti(?:e|s|es)?\b|\bsorties\b|\bsortie\b(?! de (?:situation|motif))/.test(q) && !/\b(?:situation|motif|type|date|devenir|nature) (?:de |d )?(?:la )?sortie\b/.test(q);
+  if (!encours && !sortis) return null;
+  const H = plan.table.headers || [];
+  const cols = H.filter(h => /^date (?:de |d )?sortie\b/.test(normalizeText(String(h).replace(/_/g, ' '))));
+  if (!cols.length) return null;
+  // une seule colonne de la table elle-même de préférence (pas celle d'une table reliée)
+  const routes = plan.table.routes;
+  const siennes = routes ? cols.filter(c => (routes[c] || {}).niveau === 0) : cols;
+  const choix = siennes.length ? siennes : cols;
+  if (choix.length > 1) return `« ${sortis ? 'sortis' : 'encore suivis'} » : plusieurs colonnes de date de sortie (${choix.slice(0, 3).map(c => `« ${c} »`).join(', ')}) ; précisez laquelle`;
+  const col = choix[0];
+  plan.filters = (plan.filters || []).filter(f => !(f && f.col === col));
+  plan.filters.push(sortis ? { col, op: 'neq', value: '', label: `« ${col} » renseignée (sortis, sortie)`, source: 'sortie' } : { col, op: 'eq', value: '', label: `« ${col} » vide (encore suivis, en cours, toujours, actuellement)`, source: 'sortie' });
+  return null;
+}
+// v27.5.108 — tables Grist reliées (suivi MLDS) : une valeur (« Gironde ») peut être dans plusieurs colonnes ajoutées
+// par des chemins différents (département de l'établissement du jeune, de son référent). Choix : la colonne de la table,
+// puis par un lieu, puis par la personne suivie, puis par le personnel ; la question peut nommer le chemin (« agents de
+// Gironde »). Deux colonnes du même rang qui ne disent pas la même chose : arrêt avec la question (avant : la première
+// trouvée, souvent celle du référent — 66 jeunes « de Gironde » au lieu de 33).
+function _choisirRoutes(plan) {
+  const t = plan.table, routes = t && t.routes;
+  if (!routes) return null;
+  const H = (t.headers || []).filter(h => routes[h]);
+  const q = normalizeText(plan.question || '');
+  const motsQ = new Set(q.split(' ').map(w => w.length > 3 ? w.replace(/(?:x|s)$/, '') : w));
+  const motsC = c => normalizeText(String(c).replace(/_/g, ' ')).split(' ').filter(Boolean).map(w => w.length > 3 ? w.replace(/(?:x|s)$/, '') : w);
+  const niveau = c => (routes[c] || { niveau: 1 }).niveau;
+  // nombre de mots du chemin cités par la question (« établissement d'accueil » : 2 pour Etablissement_accueil, 1 pour Etablissement)
+  const nommee = c => { const r = routes[c] && routes[c].ref; return r ? motsC(r).filter(w => w.length >= 4 && motsQ.has(w)).length : 0; };
+  const equivalentes = (a, b) => (t.objects || []).every(r => { const x = normalizeText(r?.[a]), y = normalizeText(r?.[b]); return !x || !y || x === y; });
+  const choisir = cands => {
+    let cs = [...new Set(cands)];
+    // la question nomme la sorte de colonne (« académie de Limoges » : pas la commune de Limoges)
+    const parSorte = cs.filter(c => { const m = motsC(c); return m.length && motsQ.has(m[m.length - 1]) && m[m.length - 1].length >= 4; });
+    if (parSorte.length) cs = parSorte;
+    // la question nomme le chemin (« référent », « agent », « établissement d'accueil ») : le mieux nommé
+    const meilleur = Math.max(0, ...cs.map(nommee));
+    if (meilleur > 0) cs = cs.filter(c => nommee(c) === meilleur);
+    const min = Math.min(...cs.map(niveau));
+    cs = cs.filter(c => niveau(c) === min);
+    if (cs.every(c => equivalentes(cs[0], c))) return { col: cs[0] };
+    return { ambigu: cs };
+  };
+  const vals = c => new Set(_distinctValues(t, c).map(normalizeText));
+  // une expression entière de la question est exactement une valeur d'une colonne (« lycée professionnel » : le type
+  // d'établissement) : elle l'emporte sur les mots pris un à un (avant : « professionnel » → voie professionnelle de la
+  // classe d'origine, « lycée » → nom de l'établissement)
+  const qp = ` ${q} `;
+  const phrases = [];
+  H.forEach(c => {
+    const vs = _distinctValues(t, c);
+    if (vs.length > 300) return;
+    vs.forEach(v => { const n = normalizeText(v); if (n.split(' ').length >= 2 && n.length >= 8 && qp.includes(` ${n} `)) phrases.push({ c, v, n }); });
+  });
+  if (phrases.length) {
+    const longueur = Math.max(...phrases.map(x => x.n.length));
+    const retenues = phrases.filter(x => x.n.length === longueur);
+    const n = retenues[0].n, motsP = new Set(n.split(' '));
+    const ch = choisir(retenues.map(x => x.c));
+    if (ch.ambigu) return `« ${retenues[0].v} » se trouve dans plusieurs colonnes qui ne disent pas la même chose (${ch.ambigu.slice(0, 4).map(c => `« ${c} »`).join(', ')}) : précisez laquelle`;
+    const motsF = f => [f.value, ...(f.values || []), ...((f.terms || []).flat())].filter(x => typeof x === 'string').flatMap(x => normalizeText(x).split(' ')).filter(w => w.length >= 4);
+    plan.filters = (plan.filters || []).filter(f => !(f && f.col !== ch.col && !f.univers && motsF(f).some(w => motsP.has(w) || [...motsP].some(p => p.length >= 5 && w.slice(0, 5) === p.slice(0, 5)))));
+    if (!plan.filters.some(f => f.col === ch.col && normalizeText(f.value) === n)) plan.filters.push({ col: ch.col, op: 'eq', value: retenues.find(x => x.c === ch.col).v, label: retenues.find(x => x.c === ch.col).v, source: 'valeur_exacte' });
+    if (plan.unresolvedTerms) plan.unresolvedTerms = plan.unresolvedTerms.filter(x => !normalizeText([].concat(x)[0] || '').split(' ').every(w => motsP.has(w)));
+    plan.etablissementIntrouvable = null;
+  }
+  for (const f of plan.filters || []) {
+    if (!f || !routes[f.col] || !['eq', 'in'].includes(f.op)) continue;
+    const V = (f.op === 'in' ? (f.values || []) : [f.value]).map(normalizeText).filter(Boolean);
+    if (!V.length) continue;
+    const cands = H.filter(c => { const s = vals(c); return V.every(v => s.has(v)); });
+    if (cands.length < 2 || !cands.includes(f.col)) continue;
+    const ch = choisir(cands);
+    if (ch.ambigu) return `« ${f.label || f.value} » se trouve dans plusieurs colonnes qui ne disent pas la même chose (${ch.ambigu.slice(0, 4).map(c => `« ${c} »`).join(', ')}) : précisez laquelle (par exemple en nommant ${ch.ambigu.map(c => routes[c].ref).filter(Boolean).slice(0, 2).map(r => `« ${String(r).replace(/_/g, ' ')} »`).join(' ou ') || 'la colonne'})`;
+    if (ch.col !== f.col) f.col = ch.col;
+  }
+  // « par département » : la colonne dont le DERNIER mot est « département » (pas « Departement_Code »), par le bon chemin
+  if (['group_by', 'top', 'pivot'].includes(plan.tool) && plan.targetCol && routes[plan.targetCol]) {
+    // nom de la colonne sans le préfixe de son chemin (« Agent_referent_Departement » → « Departement »)
+    const base = c => { const r = routes[c] && routes[c].ref; return r && String(c).startsWith(`${r}_`) ? String(c).slice(r.length + 1) : String(c); };
+    const mb = motsC(base(plan.targetCol));
+    const w = motsQ.has(mb[mb.length - 1]) ? null : mb.find(x => x.length >= 4 && motsQ.has(x));
+    // même colonne par d'autres chemins ; ou (« Departement_Code » pour « par département ») la colonne « Departement »
+    const cands = w ? H.filter(c => { const m = motsC(base(c)); return m[m.length - 1] === w; }) : H.filter(c => base(c) === base(plan.targetCol));
+    if (cands.length > 1 || (cands.length === 1 && cands[0] !== plan.targetCol)) {
+      if (cands.length) {
+        const ch = choisir(cands);
+        if (ch.ambigu) return `« par ${w || base(plan.targetCol)} » peut désigner plusieurs colonnes (${ch.ambigu.slice(0, 4).map(c => `« ${c} »`).join(', ')}) : précisez laquelle`;
+        plan.targetCol = ch.col;
+      }
+    }
+  }
+  return null;
+}
 // v27.5.101 — part en ÉLÈVES dans une table de vœux : « part des élèves des Landes qui ont obtenu leur vœu 1 »,
 // « pourcentage d'élèves affectés parmi ceux venant de 2nde pro », « taux d'affectation des élèves de Gironde par
 // département d'origine ». Deux comptages d'élèves différents (déjà vérifiés) : le périmètre, puis le périmètre ET la
@@ -5417,6 +5518,8 @@ function runDataEnginePlan(plan, persistentFiltersOverride) {
   if (!plan || !plan.table) return null;
   // v27.5.98 — table de vœux (base d'affectation) : « combien d'élèves » = élèves différents, pas des lignes
   { const sv = _filtreSansValeur(plan); if (sv && sv.arret) return unresolvedConceptExecution(plan, [], sv.arret); }
+  { const so = _etatParDateSortie(plan); if (so) return unresolvedConceptExecution(plan, [], so); }
+  { const rt = _choisirRoutes(plan); if (rt) return unresolvedConceptExecution(plan, [], rt); }
   if (plan.table.rowUnit === 'voeu' && plan.table.cleEleve) {
     if (!plan._sousPart && plan.tool === 'compare') return _comparerEleves({ ...plan, _sousPart: true }, persistentFiltersOverride);
     if (!plan._sousPart) { const pe = _partEleves({ ...plan, _sousPart: true }, persistentFiltersOverride); if (pe) return pe; }

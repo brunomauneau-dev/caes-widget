@@ -116,6 +116,22 @@ try {
   assert(envoyes.length >= 1, `une requête est bien partie vers Albert (${envoyes.length})`);
   assert(!fuite.length, `aucun nom, prénom ni date de naissance dans ce qui part vers Albert${fuite.length ? ` (trouvés : ${[...new Set(fuite)].join(', ')})` : ''}`);
   assert(!j.erreurs.length, `aucune erreur dans la page${j.erreurs.length ? ` (${j.erreurs.slice(0, 3).join(' ; ')})` : ''}`);
+
+  console.log('\nSuivi de jeunes (forme MLDS) : tables reliées par des références, liens lus dans Grist');
+  const SJ = D.suiviJeunes(200, 43), TJ = SJ.tables;
+  const tabs = Object.fromEntries(Object.keys(TJ).filter(k => k !== 'Jeunes').map(k => [k, colonnes(TJ[k])]));
+  Object.assign(tabs, SJ.meta);
+  const m = await ouvrir({ courante: 'Jeunes', enregistrements: TJ.Jeunes.map(j => ({ ...j, Motifs_secondaires: j.Motifs_secondaires ? j.Motifs_secondaires.slice(1) : null, Profils: j.Profils ? j.Profils.slice(1) : null })), tables: tabs });
+  const et = new Map(TJ.Etablissements.map(e => [e.id, e])), dp = new Map(TJ.Departements.map(d => [d.id, d]));
+  const gir = TJ.Jeunes.filter(j => dp.get(et.get(j.Etablissement)?.Departement)?.Departement === 'Gironde').length;
+  const lus = await m.page.evaluate(() => typeof gristReferences !== 'undefined' && !!gristReferences && !!gristReferences.Jeunes && gristReferences.Jeunes.Profils?.cible);
+  assert(lus === 'Motifs', `liens lus dans les tables internes de Grist (Profils → ${lus})`);
+  const t6 = await m.poser('combien de jeunes en Gironde');
+  assert(/Calcul exact/.test(t6) && nombre(t6, gir), `« jeunes en Gironde » (établissement → département, par les liens Grist) : ${gir} affichés`);
+  const sortis = TJ.Jeunes.filter(j => j.Date_sortie_suivi).length;
+  const t7 = await m.poser('combien de jeunes sortis du suivi');
+  assert(/Calcul exact/.test(t7) && nombre(t7, sortis), `« jeunes sortis du suivi » : ${sortis} affichés (avant : tous les jeunes)`);
+  assert(!m.erreurs.length, `aucune erreur dans la page${m.erreurs.length ? ` (${m.erreurs.slice(0, 3).join(' ; ')})` : ''}`);
 } catch (e) {
   console.error(`  ✗ erreur : ${e.stack || e.message}`); failed++;
 } finally {
