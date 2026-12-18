@@ -1760,6 +1760,17 @@ function applyMeasureSum(plan) {
     }
   }
   if (plan && plan.table && plan.table.rowUnit === 'agregat') return _mesureAgregat(plan);
+  // v27.5.109 — table d'événements (actions du suivi) : « nombre d'heures », « durée totale » = somme de la colonne de durée
+  if (plan && plan.table && plan.table.uniteLignes && ['count_rows', 'group_by', 'top'].includes(plan.tool) && !plan.listMode) {
+    const qh = normalizeText(plan.question || '');
+    if (/\b(?:heures?|duree(?:s)?(?: totale)?|temps passe)\b/.test(qh) && /\b(?:combien|nombre|total|totale|somme|cumul\w*|par)\b/.test(qh)) {
+      const col = (plan.table.headers || []).find(h => /^(?:duree|nombre d heures|heures|nb heures|temps)\b/.test(normalizeText(String(h).replace(/_/g, ' '))) && _estNumerique(plan.table, h));
+      if (!col) { plan.mesureIntrouvable = 'heures'; return plan; }
+      if (plan.tool === 'count_rows') { plan.tool = 'sum'; plan.sumCol = col; plan.sumUnit = 'heures'; }
+      else { plan.groupSumCol = col; plan.sumUnit = 'heures'; }
+      return plan;
+    }
+  }
   if (!plan || !plan.table || plan.table.rowUnit !== 'formation') return plan;
   // v27.18 — répartition (« places en BTS par académie ») : somme par groupe, pas le nombre de formations
   // (avant : « Paris : 315 » = 315 formations, affiché comme des places)
@@ -2859,6 +2870,10 @@ function motsNonReconnus(plan) {
   const cols = [plan.targetCol, plan.targetCol2, plan.sumCol, plan.groupSumCol, plan.classement?.col, plan.classement?.entite?.col, plan.part?.num, plan.part?.den, plan.part?.groupe, ...filtres.map(f => f.col)].filter(Boolean);
   const connus = new Set();
   const ajouter = t => normalizeText(t).split(' ').forEach(w => { if (w) connus.add(w); });
+  // v27.5.109 — le mot d'une ligne de la table (« actions » pour une table Activites) est compris : on compte les lignes
+  const _u = plan.table.uniteLignes;
+  if (_u) [...(_u.mots || []), _u.s, _u.p].forEach(ajouter);
+  if (plan.sumUnit === 'heures') ['heure', 'heures', 'duree', 'durees', 'temps'].forEach(ajouter); // la mesure additionnée
   if (filtres.some(f => f.source === 'specialite_lycee')) ['ses svt hggsp hlp llcer nsi amc eppcs maths math pc eco terminale lycee specialite specialites enseignement enseignements doublette'].forEach(ajouter);
   filtres.filter(f => f.op === 'or').forEach(f => (f.groupes || []).flat().forEach(g => { ajouter(g.value); ajouter(g.label || ''); (g.terms || []).forEach(t => [].concat(t).forEach(ajouter)); (g.values || []).forEach(ajouter); _motsTraduits(g.value).forEach(ajouter); ajouter(_hx(g.col || '')); }));
   if (plan.exclureEleves) ajouter(plan.exclureEleves.label || '');
@@ -5023,12 +5038,21 @@ function executerPdf(plan) {
    (« combien d'élèves… », « nombre de candidats par département ») compte des élèves DIFFÉRENTS ; une question sur
    les vœux (« combien de vœux… ») compte les lignes. Les autres calculs (part, moyenne, comparaison…) compteraient un
    élève autant de fois qu'il a de vœux : arrêt expliqué tant qu'ils ne sont pas adaptés. */
-function _parlePersonnes(question) {
+// v27.5.109 — mots qui désignent une ligne de la table (« vœux », ou « actions » pour une table Activites)
+function _motsUniteRe(table) {
+  const u = table && table.uniteLignes;
+  const mots = u ? [...new Set([...(u.mots || []), normalizeText(u.s), normalizeText(u.p)].filter(Boolean).flatMap(w => [w, `${w}s`, `${w}x`]))] : ['voeux', 'voeu', 'demandes?', 'candidatures?', 'choix'];
+  return new RegExp(`\\b(?:${mots.map(w => w.replace(/[^a-z0-9?-]/g, '')).filter(Boolean).join('|')})\\b`);
+}
+function _parlePersonnes(question, table) {
   const q = normalizeText(question || '');
-  if (/\b(?:combien|nombre)(?: total)?(?: de| d| des)? ?(?:voeux|voeu|demandes?|candidatures?|choix)\b/.test(q)) return false;
+  const unite = _motsUniteRe(table);
+  if (new RegExp(`\\b(?:combien|nombre)(?: total)?(?: de| d| des)? ?${unite.source.replace(/^\\b/, '')}`).test(q)) return false;
   const personnes = /\b(?:eleves?|candidat(?:e)?s?|jeunes|lyceen(?:ne)?s?|collegien(?:ne)?s?|personnes|enfants?|affecte(?:e)?s?|admis(?:es)?|refuse(?:e)?s?|inscrit(?:e)?s?|boursiers?|filles|garcons|ils|elles)\b/.test(q);
-  const voeux = /\b(?:voeux|voeu|demandes?|candidatures?|choix)\b/.test(q);
-  return personnes || !voeux;
+  // table d'événements (actions) : des personnes seulement si la question en parle (« combien d'entretiens individuels »
+  // compte des entretiens) ; table de vœux : des élèves sauf si elle parle de vœux
+  if (table && table.uniteLignes) return personnes;
+  return personnes || !unite.test(q);
 }
 // Vocabulaire de l'affectation, lu dans les colonnes de l'export (indicateurs Oui / Non, code de décision par tour).
 // Codes de décision (déclarés par l'utilisateur) : 1 affecté, 2 en attente, 3 refusé — au tour 1 ; les autres tours ne
@@ -5114,7 +5138,7 @@ function _vocabulaireAffectation(plan) {
     if (quoi && !choisis.length) return `aucune formation demandée ne correspond à « ${quoi} » dans les intitulés de formation du vœu (${colLibF || colMnem})`;
     if (choisis.length) {
       // « combien d'élèves en 1re pro » : demandée ou obtenue ? on ne devine pas
-      if (_parlePersonnes(plan.question) && !DEMANDE.test(qf)) return `« ${quoi || choisis[0]} » : précisez s'il s'agit des élèves qui l'ont demandée (« ont demandé une ${quoi || choisis[0]} ») ou de ceux qui y sont affectés (« affectés en ${quoi || choisis[0]} »)`;
+      if (_parlePersonnes(plan.question, plan.table) && !DEMANDE.test(qf)) return `« ${quoi || choisis[0]} » : précisez s'il s'agit des élèves qui l'ont demandée (« ont demandé une ${quoi || choisis[0]} ») ou de ceux qui y sont affectés (« affectés en ${quoi || choisis[0]} »)`;
       const cf = colLibF || colMnem;
       const motsF = new Set(choisis.flatMap(l => normalizeText(l).split(' ')).concat(colSpeF ? lignesF.filter(r => choisis.includes(String(r[colLibF] ?? '').trim())).map(r => normalizeText(String(r[colSpeF] ?? ''))).filter(Boolean) : []).concat(['1re', 'premiere', 'pro', 'professionnelle', 'generale', 'gt', 'techno', 'technologique', 'bac', 'voie', 'serie']));
       if (plan.unresolvedTerms) plan.unresolvedTerms = plan.unresolvedTerms.filter(t => !normalizeText([].concat(t)[0] || '').split(' ').every(w => motsF.has(w) || VIDES.has(w)));
@@ -5194,7 +5218,7 @@ function _uniteVoeu(plan) {
   const cle = plan.table.cleEleve;
   const arretVoc = _vocabulaireAffectation(plan);
   if (arretVoc) return unresolvedConceptExecution(plan, [], arretVoc);
-  if (!_parlePersonnes(plan.question)) { plan.uniteVoeux = true; return null; }
+  if (!_parlePersonnes(plan.question, plan.table)) { plan.uniteVoeux = true; return null; }
   if (plan.tool === 'count_rows' && !plan.compterValeurs && !plan.compterEtablissements) {
     plan.compterValeurs = { col: cle, nom: 'élèves' };
     return null;
@@ -5210,6 +5234,18 @@ function _uniteVoeu(plan) {
 // colonnes existent (avant : questions de l'open data, « moyenne de vœux confirmés », « répartition par Bonus_filiere_OPA »)
 function suggestionsAffectation(table, max = 6) {
   if (!table || table.rowUnit !== 'voeu' || !table.cleEleve) return null;
+  // v27.5.109 — table d'événements (actions du suivi) : des questions sur ces événements, pas sur des vœux
+  if (table.uniteLignes) {
+    const u = table.uniteLignes, pers = `${normalizeText(table.cleEleve).replace(/_/g, ' ').replace(/s$/, '')}s`;
+    const d = /^[aeiouyéèêh]/i.test(u.p) ? "d'" : 'de ';
+    const H = table.headers || [];
+    const feminin = /^(?:action|intervention|absence|inscription|activite|rencontre|reunion|seance|visite)$/.test(normalizeText(u.s));
+    const out = [`Combien ${d}${u.p} ?`, `Combien de ${pers} ont eu au moins ${feminin ? 'une' : 'un'} ${u.s} ?`];
+    if (H.includes('Type')) out.push(`Nombre ${d}${u.p} par type`);
+    if (H.some(h => /^duree\b/.test(normalizeText(String(h).replace(/_/g, ' '))) && _estNumerique(table, h))) out.push(`Nombre d'heures ${d}${u.p}`);
+    if (H.includes('Agent')) out.push(`Nombre ${d}${u.p} par agent`);
+    return out.slice(0, max);
+  }
   const H = table.headers || [];
   const colH = re => H.find(h => re.test(normalizeText(String(h).replace(/_/g, ' '))));
   const colV1 = colH(/admis voeu ?1\b/), colTous = colH(/admis tous (?:les )?voeux/), colDep = colH(/^departement origine/);
@@ -5265,10 +5301,15 @@ function _filtreSansValeur(plan) {
 function _etatParDateSortie(plan) {
   if (!['count_rows', 'group_by', 'top', 'sum', 'stats', 'pivot'].includes(plan.tool) || plan.part) return null;
   const q = normalizeText(plan.question || '');
-  const encours = /\b(?:encore|toujours|actuellement|en cours de) (?:suivi|accompagne|inscrit)\w*|\b(?:non|pas|jamais) sorti\w*|\bsuivis? en cours\b|\bsans (?:date de )?sortie\b/.test(q);
-  const sortis = !encours && /\bsorti(?:e|s|es)?\b|\bsorties\b|\bsortie\b(?! de (?:situation|motif))/.test(q) && !/\b(?:situation|motif|type|date|devenir|nature) (?:de |d )?(?:la )?sortie\b/.test(q);
-  if (!encours && !sortis) return null;
   const H = plan.table.headers || [];
+  // « sortis sans solution » : une valeur des données (statut), pas la date de sortie du suivi ; on retire ces
+  // expressions de la question avant de chercher « sortis » (« sortis du suivi sortis sans solution » : les deux)
+  const sg0 = x => x.split(' ').map(w => w.length > 3 ? w.replace(/(?:x|s)$/, '') : w).join(' ');
+  let q1 = ` ${sg0(q)} `;
+  H.forEach(h => { const vs = _distinctValues(plan.table, h); if (vs.length <= 300) vs.forEach(v => { const n = sg0(normalizeText(v)); if (/\bsorti/.test(n) && n.split(' ').length >= 2) q1 = q1.split(` ${n} `).join(' '); }); });
+  const encours = /\b(?:encore|toujours|actuellement|en cours de) (?:suivi|accompagne|inscrit)\w*|\b(?:non|pas|jamais) sorti\w*|\bsuivis? en cours\b|\bsans (?:date de )?sortie\b/.test(q1);
+  const sortis = !encours && /\bsorti(?:e|s|es)?\b|\bsorties\b|\bsortie\b(?! de (?:situation|motif))/.test(q1) && !/\b(?:situation|motif|type|date|devenir|nature) (?:de |d )?(?:la )?sortie\b/.test(q1);
+  if (!encours && !sortis) return null;
   const cols = H.filter(h => /^date (?:de |d )?sortie\b/.test(normalizeText(String(h).replace(/_/g, ' '))));
   if (!cols.length) return null;
   // une seule colonne de la table elle-même de préférence (pas celle d'une table reliée)
@@ -5305,33 +5346,69 @@ function _choisirRoutes(plan) {
     // la question nomme le chemin (« référent », « agent », « établissement d'accueil ») : le mieux nommé
     const meilleur = Math.max(0, ...cs.map(nommee));
     if (meilleur > 0) cs = cs.filter(c => nommee(c) === meilleur);
+    const tous = cs;
     const min = Math.min(...cs.map(niveau));
     cs = cs.filter(c => niveau(c) === min);
-    if (cs.every(c => equivalentes(cs[0], c))) return { col: cs[0] };
-    return { ambigu: cs };
+    if (!cs.every(c => equivalentes(cs[0], c))) return { ambigu: cs };
+    // colonne presque vide (l'établissement de l'action, rempli pour 20 % des actions) : un autre chemin (l'établissement
+    // du jeune) bien plus rempli et d'accord avec elle là où les deux le sont, sauf le personnel → celui-là
+    const objs = t.objects || [], remplie = c => objs.filter(r => normalizeText(r?.[c])).length / (objs.length || 1);
+    if (remplie(cs[0]) < 0.5) {
+      const mieux = tous.filter(c => niveau(c) <= 2 && remplie(c) >= 2 * remplie(cs[0]) && equivalentes(cs[0], c)).sort((a, b) => remplie(b) - remplie(a));
+      if (mieux.length) return { col: mieux[0] };
+    }
+    return { col: cs[0] };
   };
   const vals = c => new Set(_distinctValues(t, c).map(normalizeText));
   // une expression entière de la question est exactement une valeur d'une colonne (« lycée professionnel » : le type
   // d'établissement) : elle l'emporte sur les mots pris un à un (avant : « professionnel » → voie professionnelle de la
   // classe d'origine, « lycée » → nom de l'établissement)
-  const qp = ` ${q} `;
+  // singulier / pluriel indifférents (« entretiens individuels » = « Entretien individuel ») ; une valeur d'un seul mot
+  // (« Absentéisme », « MDPH ») seulement si ce mot n'est compris nulle part ailleurs
+  const sg = x => x.split(' ').map(w => w.length > 3 ? w.replace(/(?:x|s)$/, '') : w).join(' ');
+  const qp = ` ${sg(q)} `;
+  let inconnus = null;
+  const inconnu = w => { if (!inconnus) { try { inconnus = new Set(motsNonReconnus({ ...plan, tool: plan.tool === 'pivot' ? 'group_by' : plan.tool }).map(x => sg(normalizeText(x)))); } catch (e) { inconnus = new Set(); } } return inconnus.has(w); };
   const phrases = [];
   H.forEach(c => {
     const vs = _distinctValues(t, c);
     if (vs.length > 300) return;
-    vs.forEach(v => { const n = normalizeText(v); if (n.split(' ').length >= 2 && n.length >= 8 && qp.includes(` ${n} `)) phrases.push({ c, v, n }); });
+    vs.forEach(v => {
+      const n = sg(normalizeText(v));
+      const mots = n.split(' ').length;
+      if (!qp.includes(` ${n} `)) return;
+      // un mot seul : 4 lettres au moins, ou un sigle en capitales dans les données (« ASE »)
+      if ((mots >= 2 && n.length >= 8) || (mots === 1 && (n.length >= 4 || (n.length === 3 && /^[A-Z0-9]{3}$/.test(String(v).trim()))) && !/^\d+$/.test(n) && inconnu(n))) phrases.push({ c, v, n });
+    });
   });
   if (phrases.length) {
-    const longueur = Math.max(...phrases.map(x => x.n.length));
-    const retenues = phrases.filter(x => x.n.length === longueur);
-    const n = retenues[0].n, motsP = new Set(n.split(' '));
-    const ch = choisir(retenues.map(x => x.c));
-    if (ch.ambigu) return `« ${retenues[0].v} » se trouve dans plusieurs colonnes qui ne disent pas la même chose (${ch.ambigu.slice(0, 4).map(c => `« ${c} »`).join(', ')}) : précisez laquelle`;
-    const motsF = f => [f.value, ...(f.values || []), ...((f.terms || []).flat())].filter(x => typeof x === 'string').flatMap(x => normalizeText(x).split(' ')).filter(w => w.length >= 4);
-    plan.filters = (plan.filters || []).filter(f => !(f && f.col !== ch.col && !f.univers && motsF(f).some(w => motsP.has(w) || [...motsP].some(p => p.length >= 5 && w.slice(0, 5) === p.slice(0, 5)))));
-    if (!plan.filters.some(f => f.col === ch.col && normalizeText(f.value) === n)) plan.filters.push({ col: ch.col, op: 'eq', value: retenues.find(x => x.c === ch.col).v, label: retenues.find(x => x.c === ch.col).v, source: 'valeur_exacte' });
-    if (plan.unresolvedTerms) plan.unresolvedTerms = plan.unresolvedTerms.filter(x => !normalizeText([].concat(x)[0] || '').split(' ').every(w => motsP.has(w)));
-    plan.etablissementIntrouvable = null;
+    // plusieurs expressions possibles (« venant de 2nde pro » et « scolarisés absentéistes ») : toutes, des plus longues
+    // aux plus courtes, sans chevauchement
+    const motsQs = qp.trim().split(' ');
+    const position = n => { const m = n.split(' '); for (let i = 0; i + m.length <= motsQs.length; i++) if (m.every((w, k) => motsQs[i + k] === w)) return [i, i + m.length]; return null; };
+    const prises = [];
+    const parTexte = new Map();
+    phrases.forEach(x => { if (!parTexte.has(x.n)) parTexte.set(x.n, []); parTexte.get(x.n).push(x); });
+    const textes = [...parTexte.keys()].sort((x, y) => y.length - x.length);
+    for (const n of textes) {
+      const pos = position(n);
+      if (!pos || prises.some(([i, j]) => pos[0] < j && i < pos[1])) continue;
+      prises.push(pos);
+      const retenues = parTexte.get(n), motsP = new Set(n.split(' '));
+      const ch = choisir(retenues.map(x => x.c));
+      if (ch.ambigu) return `« ${retenues[0].v} » se trouve dans plusieurs colonnes qui ne disent pas la même chose (${ch.ambigu.slice(0, 4).map(c => `« ${c} »`).join(', ')}) : précisez laquelle`;
+      const motsF = f => [f.value, ...(f.values || []), ...((f.terms || []).flat())].filter(x => typeof x === 'string').flatMap(x => normalizeText(x).split(' ')).filter(w => w.length >= 4);
+      plan.filters = (plan.filters || []).filter(f => !(f && f.col !== ch.col && !f.univers && f.source !== 'valeur_exacte' && f.source !== 'sortie' && motsF(f).some(w => motsP.has(sg(w)) || [...motsP].some(p => p.length >= 5 && w.slice(0, 5) === p.slice(0, 5)))));
+      if (!plan.filters.some(f => f.col === ch.col && sg(normalizeText(f.value)) === n)) plan.filters.push({ col: ch.col, op: 'eq', value: retenues.find(x => x.c === ch.col).v, label: retenues.find(x => x.c === ch.col).v, source: 'valeur_exacte' });
+      if (plan.unresolvedTerms) plan.unresolvedTerms = plan.unresolvedTerms.filter(x => !sg(normalizeText([].concat(x)[0] || '')).split(' ').every(w => motsP.has(w)));
+    }
+    if (prises.length) plan.etablissementIntrouvable = null;
+  }
+  // « par axe » : une colonne dont le nom est exactement ce mot, même court (avant : « aucune colonne ne correspond à axe »)
+  if (['group_by', 'top', 'pivot'].includes(plan.tool) && !plan.targetCol && plan.dimensionIntrouvable) {
+    const d = sg(normalizeText(String(plan.dimensionIntrouvable).replace(/^(?:le |la |les |l |type d |type de )/, '')));
+    const c = H.find(h => sg(motsC(h).join(' ')) === d) || H.find(h => { const m = motsC(h); return m.length > 1 && sg(m[m.length - 1]) === d && d.length >= 3 && H.filter(x => sg(motsC(x)[motsC(x).length - 1]) === d).length === 1; });
+    if (c) { plan.targetCol = c; plan.dimensionIntrouvable = null; }
   }
   for (const f of plan.filters || []) {
     if (!f || !routes[f.col] || !['eq', 'in'].includes(f.op)) continue;
@@ -5446,7 +5523,7 @@ function _partEleves(plan, override) {
   const libF = f => String(f.label || f.value || '').replace(/\s*\([^()]*\)\s*$/, '').replace(/\s*\([^()]*\)\s*$/, '').trim() || _filtreEnClair(f);
   const condLib = [...ajout, ...elevesAjout].map(libF).join(' et ');
   const popLib = (eDen.plan.filters || []).filter(f => !f.univers).map(libF).join(' et ');
-  const unite = voeux ? 'vœux' : 'élèves';
+  const unite = voeux ? motUnite(plan.table, 2) : 'élèves';
   const condition = [...ajout, ...elevesAjout];
   const P = { ...plan, tool: 'part', filters: eDen.plan.filters || [], exclureEleves: eDen.plan.exclureEleves, exigerEleves: eDen.plan.exigerEleves,
     part: { mode: 'eleves', condition, quoi: `${unite} « ${condLib} »`, sur: `${unite}${popLib ? ` « ${popLib} »` : ' du périmètre'}`, unite, groupe: par ? eDen.plan.targetCol : null } };
@@ -5674,7 +5751,7 @@ function runDataEnginePlan(plan, persistentFiltersOverride) {
     const distinct = new Set(rows.map(cle).filter(Boolean)).size;
     const tous = new Set((plan.table.objects || []).map(cle).filter(Boolean)).size;
     const parCandidat = plan.table.rowUnit !== 'formation';
-    const uniteLignes = plan.table.rowUnit === 'voeu' ? 'vœux' : null;
+    const uniteLignes = plan.table.rowUnit === 'voeu' ? motUnite(plan.table, 2) : null;
     const result = { count: distinct, total: tous, formations: rows.length, totalFormations: (plan.table.objects || []).length, etablissements: true, valeurs: nom, col, parCandidat, uniteLignes };
     const exec = { kind: 'count', plan, result, text: `${nom.toUpperCase()} ${_differents(nom).toUpperCase()} = ${distinct} (${rows.length} ${uniteLignes || (parCandidat ? 'lignes' : 'formations')})`, html: renderDataEngineResultHtml('count_rows', plan, result) };
     rememberDataEngineExecution(exec);
@@ -6215,7 +6292,7 @@ function perimetreResultat(kind, plan, result) {
   if (!plan || !result) return { texte: '', html: '' };
   const table = plan.table || {};
   const totalTable = (table.objects || []).length;
-  const mot = n => table.rowUnit === 'voeu' ? (n > 1 ? 'vœux' : 'vœu') : `${table.rowUnit === 'formation' ? 'formation' : 'ligne'}${n > 1 ? 's' : ''}`;
+  const mot = n => table.rowUnit === 'voeu' ? motUnite(table, n) : `${table.rowUnit === 'formation' ? 'formation' : 'ligne'}${n > 1 ? 's' : ''}`;
   const retenues = result.etablissements === true ? result.formations
     : ['count', 'count_rows', 'sum', 'ratio'].includes(kind) ? result.count
     : kind === 'classement' || kind === 'part' || kind === 'part_groupes' ? result.total
@@ -6372,7 +6449,7 @@ function questionComprise(kind, plan, result) {
   const table = plan.table || {};
   // v27.5.82 — fichier académique : « élèves » = toutes les lignes ; « candidats » = au moins un vœu (définition SAIO)
   const _eleves = /\beleves?\b/.test(normalizeText(plan.question || '')) && !(plan.filters || []).some(f => f && f.univers);
-  const unite = table.rowUnit === 'formation' ? 'formations' : table.rowUnit === 'voeu' ? 'vœux' : (table.source === 'Fichier' ? ((plan.filters || []).some(f => f && f.univers) ? 'candidats ayant confirmé au moins un vœu' : _eleves ? 'élèves (lignes du fichier)' : 'candidats (lignes du fichier)') : 'lignes');
+  const unite = table.rowUnit === 'formation' ? 'formations' : table.rowUnit === 'voeu' ? motUnite(table, 2) : (table.source === 'Fichier' ? ((plan.filters || []).some(f => f && f.univers) ? 'candidats ayant confirmé au moins un vœu' : _eleves ? 'élèves (lignes du fichier)' : 'candidats (lignes du fichier)') : 'lignes');
   const col = c => `« ${_shortColName(c || '') || c} »`;
   try {
     if (kind === 'count' || kind === 'count_rows') {
@@ -6447,7 +6524,7 @@ function renderDataEngineResultHtml(tool, plan, result) {
     : '<p>Aucun filtre appliqué.</p>';
   // Une ligne de l'open data = une formation
   // v27.5.99 — table de vœux : une ligne = un vœu (« 15 576 vœux », pas « lignes » ni « candidats »)
-  const unit = (n, mot = 'ligne') => plan.table?.rowUnit === 'voeu' ? (n > 1 ? 'vœux' : 'vœu') : `${plan.table?.rowUnit === 'formation' ? 'formation' : mot}${n > 1 ? 's' : ''}`;
+  const unit = (n, mot = 'ligne') => plan.table?.rowUnit === 'voeu' ? motUnite(plan.table, n) : `${plan.table?.rowUnit === 'formation' ? 'formation' : mot}${n > 1 ? 's' : ''}`;
   const plannerDebug = typeof plannerPlanToDebugHtml === 'function' ? plannerPlanToDebugHtml(plan) : '';
   const debug = `<details class="msg-sources"><summary title="Détail technique du calcul (pour vérification ou support) — sans impact sur le résultat affiché ci-dessus">Plan Data Engine</summary><div style="font-size:10px;line-height:1.5;margin-top:5px"><strong>Outil</strong> : ${escapeHtml(tool)}<br><strong>Source</strong> : ${escapeHtml(plan.table?.source || 'Données')} · ${escapeHtml(plan.table?.name || 'table')}<br><strong>Colonnes détectées</strong> : ${escapeHtml((plan.mentionedCols || []).join(' | ') || '—')}</div>${plannerDebug}</details>`;
   if (tool === 'count_rows') {
