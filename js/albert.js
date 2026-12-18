@@ -912,10 +912,13 @@ ${localAnalysis.text}
   const activeTable = (typeof getActiveQueryTables === 'function') ? (getActiveQueryTables() || [])[0] : null;
   if (activeTable) {
     context += `\n\nSOURCE ACTIVE (choisie par l'utilisateur) : ${typeof activeSourceLabel === 'function' ? activeSourceLabel() : activeTable.name}. Réponds uniquement à partir de cette source et rappelle-la en une ligne dans ta réponse.`;
-    context += `\n\n${buildFullTableSynthesis(activeTable, localAnalysis?.question || '')}`;
-    const fields = activeTable.headers || [];
-    const preview = (activeTable.objects || []).slice(0, 12).map(r => fields.map(f => r[f]).join(' | ')).join('\n');
+    // v27.6.30 — colonnes nominatives retirées de la synthèse et de l'aperçu envoyés à Albert
+    const tableAlbert = typeof tableSansNominatives === 'function' ? tableSansNominatives(activeTable) : activeTable;
+    context += `\n\n${buildFullTableSynthesis(tableAlbert, localAnalysis?.question || '')}`;
+    const fields = tableAlbert.headers || [];
+    const preview = (tableAlbert.objects || []).slice(0, 12).map(r => fields.map(f => r[f]).join(' | ')).join('\n');
     context += `\n\n=== APERÇU (12 premières lignes, seulement illustratif) ===\nColonnes : ${fields.join(' | ')}\n${preview}`;
+    if ((tableAlbert._nominativesRetirees || []).length) context += `\n(Colonnes nominatives non transmises, par confidentialité : ${tableAlbert._nominativesRetirees.join(', ')}. Ne cite jamais de nom de personne.)`;
   }
 
   return context.trim();
@@ -1084,11 +1087,12 @@ ${context || "(Aucun document chargé)"}`;
       },
       body: JSON.stringify({
         model: albertConfig.model,
-        messages: [
+        // v27.6.30 — valeurs nominatives (nom, prénom, date de naissance…) masquées avant l'envoi
+        messages: (typeof messagesPourAlbert === 'function' ? messagesPourAlbert : (x => x))([
           { role: 'system', content: systemPrompt },
           ...chatHistory.slice(-6),
           { role: 'user', content: question }
-        ],
+        ]),
         temperature: 0.3
       })
     });

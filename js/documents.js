@@ -130,6 +130,58 @@ function lignesDepuisColonnes(data) {
   for (let i = 0; i < n; i++) { const o = {}; cols.forEach(c => { o[c] = data[c][i]; }); out[i] = o; }
   return out;
 }
+/* ═══════════════════════ v27.5.30 — DONNÉES NOMINATIVES : jamais envoyées à Albert ═══════════════════════
+   Suivi de jeunes (MLDS), fichiers de candidats : nom, prénom, date de naissance, INE, adresse, téléphone, courriel.
+   Les calculs du widget restent locaux ; ce qui part vers Albert (aperçu, synthèse, résultats repris dans la conversation,
+   double lecture, infographies) est filtré : chaque valeur d'une colonne nominative est remplacée par « [masqué] ». */
+const _NOMINATIF_RE = /^(?:noms?|prenoms?|nom (?:de |d )?(?:naissance|usage|famille|jeune fille)|nom (?:et )?prenoms?|prenoms? (?:et )?nom|date (?:de )?naissance|naissance|lieu (?:de )?naissance|ine|numero ine|identifiant national(?: eleve)?|adresses?(?: postale| mail| electronique)?|telephone|tel|portable|mobile|e ?mail|courriel|mail|nir|numero (?:de )?securite sociale)(?: (?:de l |du |de la |des )?(?:eleves?|jeunes?|candidats?|candidates?|responsables?|parents?|representants?|legal|legaux|agents?|referents?|1|2))*$/;
+function colonneNominative(h) {
+  const n = normalizeText(String(h ?? '').replace(/_/g, ' ')).replace(/\s+/g, ' ').trim();
+  return !!n && _NOMINATIF_RE.test(n);
+}
+function colonnesNominatives(table) {
+  return (table?.headers || Object.keys(table?.objects?.[0] || {})).filter(colonneNominative);
+}
+// la table sans ses colonnes nominatives (pour un aperçu ou une synthèse destinés à Albert)
+function tableSansNominatives(table) {
+  const noms = new Set(colonnesNominatives(table));
+  if (!table || !noms.size) return table;
+  const headers = (table.headers || []).filter(h => !noms.has(h));
+  return { ...table, headers, objects: (table.objects || []).map(r => { const o = {}; Object.keys(r || {}).forEach(k => { if (!noms.has(k)) o[k] = r[k]; }); return o; }), _nominativesRetirees: [...noms] };
+}
+let _masqueMemo = null;
+// remplace dans un texte chaque valeur des colonnes nominatives des tables actives (correspondance exacte, mots entiers)
+function masquerNominatif(texte, tables) {
+  const t = String(texte ?? '');
+  const liste = (tables || []).filter(Boolean);
+  if (!t || !liste.length) return t;
+  const cle = liste.map(x => `${x.name}:${(x.objects || []).length}`).join('|');
+  if (!_masqueMemo || _masqueMemo.cle !== cle) {
+    const vals = new Set();
+    liste.forEach(tb => colonnesNominatives(tb).forEach(c => (tb.objects || []).forEach(r => {
+      const v = r?.[c];
+      (Array.isArray(v) ? v : [v]).forEach(x => { const s = String(x ?? '').trim(); if (s.length >= 2 && !(/^\d+$/.test(s) && s.length < 6)) vals.add(s); });
+    })));
+    const tri = [...vals].sort((a, b) => b.length - a.length).slice(0, 20000);
+    const esc = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // découpe en paquets : une seule expression géante est lente
+    const re = [];
+    for (let i = 0; i < tri.length; i += 500) re.push(new RegExp(`(?<![\\p{L}\\d])(?:${tri.slice(i, i + 500).map(esc).join('|')})(?![\\p{L}\\d])`, 'gu'));
+    _masqueMemo = { cle, re };
+  }
+  return _masqueMemo.re.reduce((acc, r) => acc.replace(r, '[masqué]'), t);
+}
+// texte prêt à partir vers Albert : valeurs nominatives des sources actives masquées
+function pourAlbert(texte) {
+  let tables = [];
+  try { tables = (typeof getActiveQueryTables === 'function' ? getActiveQueryTables() : []) || []; } catch (e) { tables = []; }
+  return masquerNominatif(texte, tables);
+}
+// corps de requête vers Albert : chaque message passé par pourAlbert
+function messagesPourAlbert(messages) {
+  return (messages || []).map(m => (m && typeof m.content === 'string') ? { ...m, content: pourAlbert(m.content) } : m);
+}
+
 // v27.5.29 — colonne Référence nommée d'après la table visée (« Etablissement » → table « Etablissements ») : Grist n'y
 // garde que le numéro de ligne. Renvoie le nom de cette colonne, ou null.
 function colonneVersTable(cols, tableId) {

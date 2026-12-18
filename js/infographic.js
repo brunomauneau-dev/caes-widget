@@ -793,10 +793,11 @@ ${context || '(Aucun contexte disponible)'}`;
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       model: albertConfig.model,
-      messages: [
+      // v27.5.12 — valeurs nominatives masquées avant l'envoi
+      messages: (typeof messagesPourAlbert === 'function' ? messagesPourAlbert : (x => x))([
         { role: 'system', content: specPrompt },
         { role: 'user', content: question }
-      ],
+      ]),
       temperature: 0.2
     })
   });
