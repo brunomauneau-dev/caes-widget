@@ -362,3 +362,65 @@ export function affectation(nEleves = 800, graine = 31) {
   }
   return { voeux, eleves, offre };
 }
+
+// ─── Suivi de jeunes (forme du suivi MLDS dans Grist) ─────────────────────────────────────────────────────────────
+// Tables reliées par des colonnes « Référence » (numéros de ligne) : Activites → Jeune, Agent, Type, Etablissement ;
+// Jeunes → Etablissement, Motif_principal, Motifs_secondaires (liste), Agent_referent, Classe_origine, Profils (liste) ;
+// Etablissements → Departement → Academie. Listes encodées comme Grist (« ["L", 3, 5] »), dates en secondes.
+// `meta` : tables internes de Grist (_grist_Tables, _grist_Tables_column) décrivant ces liens. Valeurs fictives.
+export function suiviJeunes(nJeunes = 300, graine = 41) {
+  const h = hasard(graine);
+  const Academies = ['Bordeaux', 'Limoges', 'Poitiers'].map((Academie, i) => ({ id: i + 1, Academie }));
+  const DEPS = [['33', 'Gironde', 1], ['40', 'Landes', 1], ['64', 'Pyrénées-Atlantiques', 1], ['87', 'Haute-Vienne', 2], ['19', 'Corrèze', 2], ['86', 'Vienne', 3], ['17', 'Charente-Maritime', 3]];
+  const Departements = DEPS.map(([Code, Departement, Academie], i) => ({ id: i + 1, Code, Departement, Academie }));
+  const VILLES = { Gironde: ['Bordeaux', 'Mérignac'], Landes: ['Dax', 'Mont-de-Marsan'], 'Pyrénées-Atlantiques': ['Pau', 'Bayonne'], 'Haute-Vienne': ['Limoges', 'Saint-Junien'], Corrèze: ['Tulle', 'Brive'], Vienne: ['Poitiers', 'Châtellerault'], 'Charente-Maritime': ['La Rochelle', 'Rochefort'] };
+  const Etablissements = [];
+  Departements.forEach(d => ['Collège', 'Lycée professionnel', 'Lycée polyvalent'].forEach((Type, k) => {
+    const Commune = VILLES[d.Departement][k % 2];
+    Etablissements.push({ id: Etablissements.length + 1, Nom: `${Type} fictif ${String.fromCharCode(65 + k)} – ${Commune}`, Type, Commune, Departement: d.id });
+  }));
+  const PRENOMS = ['Camille', 'Yanis', 'Inès', 'Théo', 'Manon', 'Lucas', 'Jade', 'Enzo'], NOMS = ['FICTIF', 'EXEMPLE', 'MAQUETTE', 'TEMOIN', 'ESSAI'];
+  const Agents = Departements.flatMap((d, i) => [0, 1].map(k => ({ Prenom: PRENOMS[(i + k) % 8], Nom: NOMS[(i * 2 + k) % 5], Departement: d.id, Role: 'Agent' }))).map((a, i) => ({ id: i + 1, ...a }));
+  const Motifs = [['M_ABS', 'Absentéisme', 'Assiduité', 'Motif'], ['M_MOTIV', 'Motivation scolaire', 'Assiduité', 'Motif'], ['M_PROJET', 'Travail de projet', 'Orientation', 'Motif'],
+    ['M_FAM', 'Difficultés familiales', 'Social', 'Motif'], ['P_MDPH', 'MDPH', 'Profil', 'Profil'], ['P_ASE', 'ASE', 'Profil', 'Profil']].map(([Code, Libelle, Famille, Nature], i) => ({ id: i + 1, Code, Libelle, Famille, Nature }));
+  const Types_activite = [['ENT', 'Entretien individuel', 'Suivi individuel'], ['GPDS', 'Réunion GPDS', 'Ingénierie technique'], ['FAM', 'Rencontre famille', 'Suivi individuel'], ['ATEL', 'Atelier collectif', 'Pédagogie']]
+    .map(([Code, Libelle, Axe], i) => ({ id: i + 1, Code, Libelle, Axe }));
+  const Classes_origine = [['3e Générale', '1er cycle'], ['2nde GT', 'Voie générale et technologique'], ['2nde Pro', 'Voie professionnelle'], ['CAP 1', 'Voie professionnelle']].map(([Classe, Cycle], i) => ({ id: i + 1, Classe, Cycle }));
+  const SITUATIONS = ['Reprise statut scolaire', 'Reprise apprentissage', "Abandon en cours d'action, injoignables"];
+  const T0 = Date.UTC(2025, 8, 1) / 1000, J = 86400;
+  const Jeunes = [], Activites = [];
+  for (let i = 1; i <= nJeunes; i++) {
+    const etab = h.entier(1, Etablissements.length), dep = Etablissements[etab - 1].Departement;
+    const agents = Agents.filter(a => a.Departement === dep);
+    // un référent d'un AUTRE département dans 30 % des cas (le département du référent ≠ celui de l'établissement)
+    const ref = h.r() < 0.3 ? h.entier(1, Agents.length) : h.choix(agents).id;
+    const entree = T0 + h.entier(0, 200) * J, sorti = h.r() < 0.55;
+    const motifs2 = h.r() < 0.5 ? ['L', h.entier(1, 4)] : null;
+    Jeunes.push({ id: i, Identifiant: `J-2025-${String(i).padStart(4, '0')}`, Nom: h.choix(NOMS), Prenom: h.choix(PRENOMS), Etablissement: h.r() < 0.06 ? 0 : etab,
+      Statut: h.choix(['Sorti sans solution', 'Scolarisé - absentéiste', 'Scolarisé - en risque']), Motif_principal: h.entier(1, 4), Motifs_secondaires: motifs2, Agent_referent: ref,
+      Date_entree_suivi: entree, Date_sortie_suivi: sorti ? entree + h.entier(20, 150) * J : null, Situation_sortie: sorti ? h.choix(SITUATIONS) : null,
+      Sexe: h.r() < 0.5 ? 'F' : 'M', Date_naissance: Date.UTC(2008 + h.entier(0, 3), h.entier(0, 11), h.entier(1, 28)) / 1000, Classe_origine: h.entier(1, 4), Profils: h.r() < 0.3 ? ['L', h.entier(5, 6)] : null });
+    const na = h.entier(0, 6);
+    for (let k = 0; k < na; k++) Activites.push({ id: Activites.length + 1, Date: entree + h.entier(0, 120) * J, Duree_h: h.entier(1, 3), Type: h.entier(1, 4), Agent: ref, Jeune: i, Etablissement: h.r() < 0.2 ? etab : 0 });
+  }
+  const tables = { Academies, Departements, Etablissements, Agents, Motifs, Types_activite, Classes_origine, Jeunes, Activites };
+  // tables internes de Grist décrivant les liens (comme grist.docApi.fetchTable('_grist_Tables_column'))
+  const LIENS = [['Departements', 'Academie', 'Ref:Academies', 'Academie'], ['Etablissements', 'Departement', 'Ref:Departements', 'Departement'], ['Agents', 'Departement', 'Ref:Departements', 'Departement'],
+    ['Jeunes', 'Etablissement', 'Ref:Etablissements', 'Nom'], ['Jeunes', 'Motif_principal', 'Ref:Motifs', 'Libelle'], ['Jeunes', 'Motifs_secondaires', 'RefList:Motifs', 'Libelle'],
+    ['Jeunes', 'Agent_referent', 'Ref:Agents', null], ['Jeunes', 'Classe_origine', 'Ref:Classes_origine', 'Classe'], ['Jeunes', 'Profils', 'RefList:Motifs', 'Libelle'],
+    ['Activites', 'Jeune', 'Ref:Jeunes', 'Identifiant'], ['Activites', 'Agent', 'Ref:Agents', null], ['Activites', 'Type', 'Ref:Types_activite', 'Libelle'], ['Activites', 'Etablissement', 'Ref:Etablissements', 'Nom']];
+  const noms = Object.keys(tables);
+  const colonnes = [];
+  noms.forEach((t, ti) => Object.keys(tables[t][0]).filter(c => c !== 'id').forEach(c => colonnes.push({ id: colonnes.length + 1, parentId: ti + 1, colId: c, type: 'Any', visibleCol: 0 })));
+  LIENS.forEach(([t, c, type, vis]) => {
+    const col = colonnes.find(x => x.parentId === noms.indexOf(t) + 1 && x.colId === c);
+    col.type = type;
+    if (vis) col.visibleCol = colonnes.find(x => x.parentId === noms.indexOf(type.split(':')[1]) + 1 && x.colId === vis).id;
+  });
+  const enColonnes = rows => { const o = {}; Object.keys(rows[0]).forEach(k => { o[k] = rows.map(r => r[k]); }); return o; };
+  const meta = { _grist_Tables: { id: noms.map((_, i) => i + 1), tableId: noms }, _grist_Tables_column: enColonnes(colonnes) };
+  // liens au format de documents.js (gristReferences), pour les tests sans navigateur
+  const refs = {};
+  LIENS.forEach(([t, c, type, vis]) => { (refs[t] = refs[t] || {})[c] = { cible: type.split(':')[1], liste: type.startsWith('RefList'), affiche: vis }; });
+  return { tables, meta, refs };
+}

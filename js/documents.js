@@ -121,6 +121,8 @@ function avecUnite(t) {
    par une colonne commune dont les valeurs sont uniques dans la table liée (Identifiant élève, Code vœu…).
    Une colonne « Référence » (numéro de ligne de la table liée) est reconnue aussi. Rien n'est écrit dans Grist. */
 let gristTablesLiees = [];        // [{ nom, objets }] — lues par albert.js (grist.docApi)
+let gristTableCourante = '';      // v27.5.31 — identifiant de la table du widget (ex. « Activites »)
+let gristReferences = null;       // v27.5.31 — { Table: { colonne: { cible, liste, affiche } } } lu dans Grist (_grist_Tables_column)
 let gristLiaisonEtat = '';        // '' | 'ok' | 'refusee'
 function lignesDepuisColonnes(data) {
   const cols = Object.keys(data || {});
@@ -135,9 +137,15 @@ function lignesDepuisColonnes(data) {
    Les calculs du widget restent locaux ; ce qui part vers Albert (aperçu, synthèse, résultats repris dans la conversation,
    double lecture, infographies) est filtré : chaque valeur d'une colonne nominative est remplacée par « [masqué] ». */
 const _NOMINATIF_RE = /^(?:noms?|prenoms?|nom (?:de |d )?(?:naissance|usage|famille|jeune fille)|nom (?:et )?prenoms?|prenoms? (?:et )?nom|date (?:de )?naissance|naissance|lieu (?:de )?naissance|ine|numero ine|identifiant national(?: eleve)?|adresses?(?: postale| mail| electronique)?|telephone|tel|portable|mobile|e ?mail|courriel|mail|nir|numero (?:de )?securite sociale)(?: (?:de l |du |de la |des )?(?:eleves?|jeunes?|candidats?|candidates?|responsables?|parents?|representants?|legal|legaux|agents?|referents?|1|2))*$/;
+// v27.5.31 — aussi préfixée par une colonne de référence (« Agent_referent_Nom », « Jeune_Prenom »), créée par les jointures
+const _NOMINATIF_FIN_RE = /(?:^| )(?:noms?|prenoms?|date (?:de )?naissance|ine|courriel|e ?mail|telephone)$/;
+const _PREFIXE_LIEU_RE = /^(?:etablissements?|structures?|organismes?|dispositifs?|formations?|lycees?|colleges?|communes?|villes?|bassins?|departements?|academies?|regions?|types?|motifs?|classes?|ecoles?|cfa|centres?)\b/;
 function colonneNominative(h) {
   const n = normalizeText(String(h ?? '').replace(/_/g, ' ')).replace(/\s+/g, ' ').trim();
-  return !!n && _NOMINATIF_RE.test(n);
+  if (!n) return false;
+  if (_NOMINATIF_RE.test(n)) return true;
+  // « Etablissement_Nom » : le nom d'un établissement, pas d'une personne
+  return _NOMINATIF_FIN_RE.test(n) && !_PREFIXE_LIEU_RE.test(n) && n.split(' ').length <= 4;
 }
 function colonnesNominatives(table) {
   return (table?.headers || Object.keys(table?.objects?.[0] || {})).filter(colonneNominative);
@@ -199,10 +207,12 @@ function joindreTablesLiees(objets, liees) {
     if (!lignes.length) continue;
     const colsU = Object.keys(lignes[0]).filter(f => f !== 'id' && f !== 'manualSort');
     // clé : colonne présente dans les deux tables, à valeurs uniques (et remplies) dans la table liée
+    // v27.5.31 — et qui relie vraiment au moins la moitié des lignes (« Nom » présent dans Jeunes et Etablissements : non)
+    const _taux = c => { const ks = new Set(lignes.map(r => String(r[c]).trim())); const ids = new Set(lignes.map(r => r.id)); return res.filter(o => { const v = _idRef(o?.[c]); return ks.has(String(v ?? '').trim()) || (typeof v === 'number' && ids.has(v)); }).length / res.length; };
     const cle = colsU.find(c => {
       if (!pris.has(c)) return false;
       const vals = lignes.map(r => String(r?.[c] ?? '').trim());
-      return vals.every(Boolean) && new Set(vals).size === vals.length;
+      return vals.every(Boolean) && new Set(vals).size === vals.length && _taux(c) >= 0.5;
     });
     if (!cle) {
       // référence sans colonne commune : la colonne porte le nom de la table et contient ses numéros de ligne
@@ -251,6 +261,131 @@ function joindreTablesLiees(objets, liees) {
   }
   return { objets: res, jointures };
 }
+/* ═══════════════════════ v27.5.31 — RÉFÉRENCES GRIST (tables reliées en chaîne) ═══════════════════════
+   Suivi MLDS : Activites → Jeune → Etablissement → Departement → Academie ; Jeunes → Motif_principal (→ Motifs),
+   Motifs_secondaires (liste de références), Agent_referent (→ Agents)… Grist ne garde dans ces colonnes que des
+   numéros de ligne. Les liens viennent de Grist (type « Ref:Table » de chaque colonne) quand le widget peut les lire,
+   sinon du nom de la colonne (vérifié : les numéros doivent exister dans la table visée). Le numéro est remplacé par la
+   valeur lisible ; les colonnes de la table visée sont ajoutées (préfixées par la colonne de référence en cas de
+   doublon de nom), en suivant la chaîne sur 3 niveaux au plus. */
+const _singulier = w => w.length > 3 ? w.replace(/(?:x|s)$/, '') : w;
+const _motsNom = x => normalizeText(String(x || '').replace(/_/g, ' ')).split(' ').filter(Boolean).map(_singulier);
+const _listeRef = v => Array.isArray(v) ? (v[0] === 'L' ? v.slice(1) : v) : null;
+const _idRef = v => (v && typeof v === 'object' && !Array.isArray(v) && 'id' in v) ? v.id : v;
+// liens déduits des noms : « Motif_principal » → Motifs, « Agent_referent » → Agents, « Type » → Types_activite
+function referencesDeduites(objets, tables) {
+  const out = {};
+  if (!Array.isArray(objets) || !objets.length) return out;
+  const noms = Object.keys(tables || {});
+  Object.keys(objets[0]).filter(c => c !== 'id' && c !== 'manualSort').forEach(c => {
+    const vals = objets.map(r => r?.[c]);
+    const liste = vals.some(v => Array.isArray(v));
+    const ids = vals.flatMap(v => liste ? (_listeRef(v) || []) : [_idRef(v)]).filter(v => v !== null && v !== undefined && v !== '' && v !== 0);
+    if (!ids.length || ids.some(v => typeof v !== 'number' || !Number.isInteger(v))) return;
+    const mc = _motsNom(c);
+    const exacte = noms.filter(t => _motsNom(t).join(' ') === mc.join(' '));
+    const premier = noms.filter(t => _motsNom(t)[0] === mc[0]);
+    const exactePremier = premier.filter(t => _motsNom(t).length === 1);
+    const cible = exacte.length === 1 ? exacte[0] : premier.length === 1 ? premier[0] : exactePremier.length === 1 ? exactePremier[0] : null;
+    if (!cible) return;
+    const parId = new Set((tables[cible] || []).map(r => r.id));
+    if (ids.filter(v => parId.has(v)).length < ids.length * 0.9) return; // des numéros qui n'existent pas : pas une référence
+    out[c] = { cible, liste };
+  });
+  return out;
+}
+// colonne lisible d'une table (« Libelle », « Nom », « Departement »…) : celle de Grist, sinon la 1re colonne de texte
+// table de personnes (« Jeunes », « Agents », « Eleves ») : on montre l'identifiant, jamais le nom ; à défaut « Prénom NOM »
+// (masqué avant tout envoi à Albert). Autre table (« Etablissements », « Motifs ») : « Nom », « Libelle »… conviennent.
+const _TABLE_PERSONNES_RE = /^(?:jeune|eleve|candidat|agent|personne|responsable|usager|beneficiaire|stagiaire|apprenti|referent|utilisateur|membre|contact|etudiant|salarie|parent|famille)\b/;
+const _PRENOM_NOM = '\u0001prenom_nom';
+function _colonneAffichee(lignes, nom, imposee) {
+  if (imposee && lignes.some(r => imposee in r)) return imposee;
+  const cols = Object.keys(lignes[0] || {}).filter(c => c !== 'id' && c !== 'manualSort');
+  const texte = cols.filter(c => lignes.every(r => r[c] === null || r[c] === undefined || r[c] === '' || typeof r[c] === 'string') && lignes.some(r => typeof r[c] === 'string' && r[c].trim()));
+  const sing = _motsNom(nom).join(' ');
+  if (_TABLE_PERSONNES_RE.test(sing)) {
+    const id = texte.find(c => /^(?:identifiant|id|code|matricule|numero|reference)\b/.test(_motsNom(c).join(' ')) && !colonneNominative(c));
+    if (id) return id;
+    if (cols.some(c => /^nom$/.test(_motsNom(c).join(' '))) && cols.some(c => /^prenom$/.test(_motsNom(c).join(' ')))) return _PRENOM_NOM;
+    return texte.find(c => !colonneNominative(c)) || null;
+  }
+  return texte.find(c => _motsNom(c).join(' ') === sing) || texte.find(c => /^(?:libelle|intitule|denomination|nom|identifiant|motif|classe)\b/.test(_motsNom(c).join(' ')))
+    || texte[0] || null;
+}
+function enrichirParReferences(objets, nomTable, tables, refs, chemin = [], memo = new Map()) {
+  const jointures = [];
+  const mesRefs = (refs && refs[nomTable]) || {};
+  if (!Array.isArray(objets) || !objets.length || !Object.keys(mesRefs).length || chemin.length >= 4) return { objets, jointures };
+  // listes encodées par Grist (« ["L", 3] ») : des listes simples
+  let res = objets.map(r => { const o = { ...r }; Object.keys(o).forEach(k => { if (Array.isArray(o[k]) && o[k][0] === 'L') o[k] = o[k].slice(1); }); return o; });
+  const propres = new Set(objets.flatMap(r => Object.keys(r)));
+  // 1er passage : tables visées, enrichies elles-mêmes (en chaîne), et leurs colonnes
+  const etapes = [];
+  for (const [col, ref] of Object.entries(mesRefs)) {
+    const cible = ref.cible;
+    if (!tables[cible] || !tables[cible].length || cible === nomTable || chemin.includes(cible)) continue;
+    const cleMemo = `${cible}|${[...chemin, nomTable].join('>')}`;
+    if (!memo.has(cleMemo)) memo.set(cleMemo, enrichirParReferences(tables[cible], cible, tables, refs, [...chemin, nomTable], memo));
+    const lignes = memo.get(cleMemo).objets;
+    // tables atteintes plus loin dans la chaîne (Etablissement → Departement → Academie) : notées aussi
+    memo.get(cleMemo).jointures.forEach(j => { if (!jointures.some(x => x.table === j.table)) jointures.push({ ...j, indirecte: true, colonnes: [] }); });
+    // colonne lisible choisie sur la table d'origine (pas sur les colonnes ajoutées par la chaîne)
+    const affiche = _colonneAffichee(tables[cible], cible, ref.affiche);
+    const cles = ref.liste ? [] : [...new Set(lignes.flatMap(r => Object.keys(r)))].filter(c => c !== 'id' && c !== 'manualSort' && c !== affiche);
+    etapes.push({ col, ref, cible, lignes, affiche, cles });
+  }
+  // noms : une colonne présente dans plusieurs tables visées (ou déjà dans la table) est préfixée PARTOUT par sa colonne
+  // de référence (« Agent_Departement », « Jeune_Departement ») : aucun choix au hasard d'une version « sans préfixe »
+  const compte = new Map();
+  etapes.forEach(e => e.cles.forEach(c => compte.set(c, (compte.get(c) || 0) + 1)));
+  const pris = new Set(propres);
+  etapes.forEach(e => {
+    e.noms = new Map();
+    e.cles.forEach(c => { let n = (compte.get(c) > 1 || propres.has(c)) ? `${e.col}_${c}` : c; let k = 2; while (pris.has(n)) n = `${e.col}_${c}_${k++}`; e.noms.set(c, n); pris.add(n); });
+  });
+  // 2e passage : valeurs
+  for (const e of etapes) {
+    const parId = new Map(e.lignes.map(r => [r.id, r]));
+    const _pn = r => { const c = Object.keys(r); const p = c.find(x => /^prenom$/.test(_motsNom(x).join(' '))), n = c.find(x => /^nom$/.test(_motsNom(x).join(' '))); return `${r[p] ?? ''} ${r[n] ?? ''}`.trim(); };
+    const valeur = r => e.affiche === _PRENOM_NOM ? _pn(r) : e.affiche ? r[e.affiche] : r.id;
+    if (e.ref.liste) {
+      // liste de références (« Motifs_secondaires ») : la liste des valeurs lisibles
+      res.forEach(o => { const l = _listeRef(o[e.col]); if (l) o[e.col] = l.map(id => { const r = parId.get(id); return r ? valeur(r) : null; }).filter(v => v !== null && v !== undefined && v !== ''); });
+      jointures.push({ table: e.cible, cle: e.col, colonnes: [], reference: true, liste: true });
+      continue;
+    }
+    let trouves = 0, avecId = 0;
+    res.forEach(o => {
+      const id = _idRef(o[e.col]);
+      const r = (id === null || id === undefined || id === '' || id === 0) ? null : parId.get(id);
+      if (id !== null && id !== undefined && id !== '' && id !== 0) avecId++;
+      // chaque ligne reçoit toutes les colonnes (vides si la référence est vide ou inconnue)
+      e.cles.forEach(c => { o[e.noms.get(c)] = r ? r[c] : ''; });
+      if (!r) { if (!id) o[e.col] = ''; return; }
+      trouves++;
+      o[e.col] = valeur(r);
+    });
+    jointures.push({ table: e.cible, cle: e.col, colonnes: [...e.noms.values()], trouves, avecId, reference: true });
+  }
+  return { objets: res, jointures };
+}
+// v27.5.31 — chemin de chaque colonne ajoutée : 0 = colonne de la table, 1 = par un lieu (Etablissement), 2 = par la
+// personne suivie (Jeune, Eleve), 3 = par le personnel (Agent, référent). Sert à choisir entre « Etablissement_Departement »
+// et « Agent_referent_Departement » quand une valeur (« Gironde ») est dans les deux.
+const _TABLE_PERSONNEL_RE = /^(?:agent|referent|utilisateur|membre|conseiller|personnel|enseignant|professeur|psychologue|coordonnateur|formateur|tuteur)\b/;
+function routesDesColonnes(headers, jointures, propres) {
+  if (!(jointures || []).some(j => j.reference && !j.liste)) return null; // tables reliées par une colonne commune : sans objet
+  const r = {};
+  const siennes = new Set((propres || []).flatMap(o => Object.keys(o || {})));
+  (headers || []).forEach(h => { r[h] = { niveau: siennes.has(h) ? 0 : 1, ref: null }; });
+  (jointures || []).filter(j => !j.indirecte && !j.liste && j.reference).forEach(j => {
+    const sing = _motsNom(j.table).join(' ');
+    const niveau = _TABLE_PERSONNEL_RE.test(sing) ? 3 : _TABLE_PERSONNES_RE.test(sing) ? 2 : 1;
+    (j.colonnes || []).forEach(c => { r[c] = { niveau, ref: j.cle }; });
+  });
+  return r;
+}
 let _gristJointMemo = null;
 
 function buildGristQueryTable() {
@@ -284,10 +419,20 @@ function buildGristQueryTable() {
   const liees = (typeof gristTablesLiees !== 'undefined' && Array.isArray(gristTablesLiees)) ? gristTablesLiees : [];
   if (liees.length) {
     if (_gristJointMemo && _gristJointMemo.recs === gristRecords && _gristJointMemo.liees === liees) return _gristJointMemo.table;
-    const { objets, jointures } = joindreTablesLiees(gristRecords, liees);
+    // v27.5.31 — références Grist (lues dans le document, sinon déduites des noms), en chaîne ; puis colonnes communes
+    const tables = Object.fromEntries(liees.map(t => [t.nom, t.objets || []]));
+    const principale = (typeof gristTableCourante !== 'undefined' && gristTableCourante) || '__principale__';
+    tables[principale] = gristRecords;
+    const refs = {};
+    // liens lus dans le document (exacts) ; sinon déduits des noms de colonnes
+    Object.keys(tables).forEach(n => { refs[n] = gristReferences ? (gristReferences[n === principale ? (gristTableCourante || n) : n] || {}) : referencesDeduites(tables[n], tables); });
+    const parRef = enrichirParReferences(gristRecords, principale, tables, refs);
+    const restantes = liees.filter(t => !parRef.jointures.some(j => j.table === t.nom));
+    const parCle = joindreTablesLiees(parRef.objets, restantes);
+    const objets = parCle.objets, jointures = [...parRef.jointures, ...parCle.jointures];
     if (jointures.length) {
       const headers = Object.keys(objets[0]).filter(f => f !== 'id' && f !== 'manualSort');
-      const table = avecUnite({ source: 'Grist', name: `Table Grist connectée (+ ${jointures.map(j => j.table).join(', ')})`, headers, objects: objets, jointures });
+      const table = avecUnite({ source: 'Grist', name: `Table Grist connectée (+ ${[...new Set(jointures.map(j => j.table))].join(', ')})`, headers, objects: objets, jointures, routes: routesDesColonnes(headers, jointures, gristRecords) });
       _gristJointMemo = { recs: gristRecords, liees, table };
       return table;
     }

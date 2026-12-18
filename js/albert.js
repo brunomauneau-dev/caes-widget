@@ -456,15 +456,36 @@ async function chargerTablesLieesGrist() {
     if (courante && courante === _liaisonTable) return;
     const ids = await grist.docApi.listTables();
     const champs = new Set(Object.keys(gristRecords[0] || {}).filter(c => c !== 'id' && c !== 'manualSort'));
+    // v27.6.31 — liens exacts du document : type « Ref:Table » / « RefList:Table » de chaque colonne (tables internes de
+    // Grist). Illisibles (accès limité, version de Grist) : les liens sont déduits des noms de colonnes.
+    let refs = null;
+    try {
+      const tb = await grist.docApi.fetchTable('_grist_Tables'), co = await grist.docApi.fetchTable('_grist_Tables_column');
+      const nomTable = new Map((tb.id || []).map((x, i) => [x, tb.tableId[i]])), nomCol = new Map((co.id || []).map((x, i) => [x, co.colId[i]]));
+      refs = {};
+      (co.id || []).forEach((x, i) => {
+        const m = /^(Ref|RefList):(.+)$/.exec(String(co.type[i] || ''));
+        const t = nomTable.get(co.parentId[i]);
+        if (!m || !t) return;
+        (refs[t] = refs[t] || {})[co.colId[i]] = { cible: m[2], liste: m[1] === 'RefList', affiche: co.visibleCol && co.visibleCol[i] ? (nomCol.get(co.visibleCol[i]) || null) : null };
+      });
+      if (!Object.keys(refs).length) refs = null;
+    } catch (e) { refs = null; }
+    // tables atteintes par les liens depuis la table du widget (en chaîne)
+    const atteintes = new Set();
+    if (refs && courante) { const file = [courante]; while (file.length) { const t = file.shift(); Object.values(refs[t] || {}).forEach(r => { if (!atteintes.has(r.cible) && r.cible !== courante) { atteintes.add(r.cible); file.push(r.cible); } }); } }
     const liees = [];
     for (const id of ids || []) {
       if (id === courante || /^_grist/i.test(id)) continue;
       const data = await grist.docApi.fetchTable(id);
+      if (atteintes.has(id)) { liees.push({ nom: id, objets: lignesDepuisColonnes(data) }); continue; }
       // aucune colonne commune, ni colonne Référence à son nom (« Etablissement » → « Etablissements ») : sans rapport
       if (!Object.keys(data || {}).some(c => champs.has(c)) && !(typeof colonneVersTable === 'function' && colonneVersTable(champs, id))) continue;
       liees.push({ nom: id, objets: lignesDepuisColonnes(data) });
     }
     gristTablesLiees = liees;
+    gristReferences = refs;
+    gristTableCourante = courante || '';
     gristLiaisonEtat = 'ok';
     _liaisonTable = courante;
     const info = document.getElementById('grist-info');

@@ -79,7 +79,7 @@ Le navigateur ne peut pas appeler Albert API directement (CORS). Le widget passe
 
 ## Suite de tests
 
-91 fichiers, 3 410 tests. Depuis la racine du repo :
+92 fichiers, 3 465 tests. Depuis la racine du repo :
 
 ```bash
 npm test
@@ -201,9 +201,11 @@ Tous les fichiers de test sont des modules ESM (`"type": "module"` dans `package
 
 `js/test_tables_grist.js` vérifie une table Grist telle que Grist la donne au widget : cases à cocher (true / false), listes de choix (plusieurs valeurs par case : « contient SVT », répartition par valeur et non par combinaison), cellules vides (« sans note »), « sans apprentissage » (case non cochée, avant : les apprentis), sigles en capitales (« SES » n'est pas le possessif « ses »), colonne Référence nommée d'après la table visée (« Etablissement » → table « Etablissements » : ville, département et nom du lycée). Banc correspondant : 0 chiffre faux sur 2 400.
 
-`tests/navigateur.mjs` (11 tests, hors `npm test`) ouvre le widget dans Chromium : la vraie page `index.html`, ses scripts dans leur ordre, Grist simulé avec des données fictives (table de candidats avec cases à cocher, listes de choix et référence ; base d'affectation Voeux / Eleves / Offre ; table de jeunes suivis avec noms et prénoms), Albert et l'open data coupés ou simulés. Il vérifie qu'aucune erreur ne survient dans la page et que les chiffres affichés sont exacts. GitHub Actions le lance à chaque modification (tâche « navigateur » de `tests.yml`) ; sur la version de la panne v27.5.104, 7 tests sur 8 échouent. En local : `npm install --no-save playwright && npx playwright install chromium`, puis `node tests/navigateur.mjs`.
+`tests/navigateur.mjs` (15 tests, hors `npm test`) ouvre le widget dans Chromium : la vraie page `index.html`, ses scripts dans leur ordre, Grist simulé avec des données fictives (table de candidats avec cases à cocher, listes de choix et référence ; base d'affectation Voeux / Eleves / Offre ; table de jeunes suivis avec noms et prénoms ; suivi de jeunes en tables reliées par des références, liens lus dans les tables internes de Grist), Albert et l'open data coupés ou simulés. Il vérifie qu'aucune erreur ne survient dans la page et que les chiffres affichés sont exacts. GitHub Actions le lance à chaque modification (tâche « navigateur » de `tests.yml`) ; sur la version de la panne v27.5.104, 7 tests sur 8 échouent. En local : `npm install --no-save playwright && npx playwright install chromium`, puis `node tests/navigateur.mjs`.
 
 `js/test_confidentialite.js` vérifie que les données nominatives (nom, prénom, date de naissance, INE, adresse, téléphone, courriel) ne partent jamais vers Albert : colonnes reconnues (et faux positifs : « Nom de l'établissement », « Nombre de vœux »…), table pour Albert sans ces colonnes, synthèse automatique sans leurs valeurs, résultats repris dans la conversation masqués (« [masqué] »), requête de double lecture sans aucun nom, calculs locaux inchangés. Le test navigateur capture la requête réellement envoyée à Albert sur une table de jeunes suivis.
+
+`js/test_mlds.js` vérifie, sur un suivi de jeunes fictif en tables Grist reliées (forme du suivi MLDS : Jeunes, Activites, Etablissements, Departements, Academies, Agents, Motifs…), dans les deux modes (liens lus dans Grist, liens déduits des noms) : tables reliées en chaîne (Jeune → Etablissement → Departement → Academie), numéros remplacés par la valeur lisible (identifiant pour une personne, jamais son nom), listes de références décodées, colonnes de même nom préfixées par leur chemin, choix du chemin (« jeunes en Gironde » : département de l'établissement, pas du référent ; « dont le référent est en Gironde » ; arrêt si deux colonnes du même rang divergent), expression exacte (« lycée professionnel »), « sortis du suivi » / « encore suivis ».
 
 `js/test_part_groupes.js` vérifie les **taux par groupe** : « pourcentage de candidats sans proposition par département », « part des boursiers par académie », « taux de remplissage des BTS par académie » donnent un taux calculé **dans** chaque groupe (avant : la répartition du total entre groupes, lue à tort comme un taux), avec la ligne « Ensemble », l'export, le graphique et les relances (« taux de proposition des boursiers » puis « et par département ? »).
 
